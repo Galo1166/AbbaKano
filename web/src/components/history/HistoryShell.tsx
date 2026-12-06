@@ -6,9 +6,17 @@ import { supabase } from "@/lib/supabase";
 import { WebBottomNav } from "@/components/navigation/WebBottomNav";
 import { WebDesktopSidebar } from "@/components/navigation/WebDesktopSidebar";
 import { useThemeMode } from "@/lib/theme";
+import { getCachedPlans, preloadAllDataPlans } from "@/components/data/DataPurchaseShell";
+import {
+  downloadDataReceiptImage,
+  formatExactReceiptTimestamp,
+  resolveDataBundleDetails,
+  shareDataReceiptImage,
+} from "@/lib/dataReceiptImage";
 
 type Transaction = {
   id?: string | number;
+  reference?: string;
   type?: string;
   label?: string;
   amount?: number;
@@ -19,6 +27,8 @@ type Transaction = {
   phoneNumber?: string;
   network?: string;
   accountNumber?: string;
+  planCode?: string;
+  providerResponse?: Record<string, unknown>;
   token?: string;
   units?: string;
   customerName?: string;
@@ -142,7 +152,31 @@ function isCreditTransaction(transaction: Transaction) {
     (type === "adjustment" && transaction.metadata?.direction === "credit");
 }
 
+function getDataDetailsForTx(transaction: Transaction) {
+  const netUpper = String(transaction.network || "").toUpperCase();
+  const validNet =
+    netUpper === "MTN" || netUpper === "AIRTEL" || netUpper === "GLO" || netUpper === "9MOBILE"
+      ? netUpper
+      : null;
+  const cachedPlans = validNet ? getCachedPlans(validNet) : null;
+
+  return resolveDataBundleDetails({
+    rawLabel:
+      (typeof transaction.metadata?.plan_label === "string" && transaction.metadata.plan_label) ||
+      transaction.label ||
+      null,
+    network: transaction.network || (transaction.metadata?.network as string | undefined) || null,
+    planCode: transaction.planCode || (transaction.metadata?.plan_code as string | undefined) || null,
+    providerResponse: transaction.providerResponse || null,
+    cachedPlans,
+  });
+}
+
 function displayTitle(transaction: Transaction) {
+  if (transactionCategory(transaction) === "Data Bundles" || transaction.type === "data") {
+    const details = getDataDetailsForTx(transaction);
+    return `${details.network} ${details.headline}`.trim();
+  }
   return transaction.label || (transaction.type || "Wallet Transaction").replaceAll("_", " ");
 }
 
@@ -156,11 +190,7 @@ function recipientPhone(transaction: Transaction) {
 
 function displayDate(value?: string) {
   if (!value) return "Recent activity";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString("en-NG", {
-    dateStyle: "medium",
-    timeStyle: "short",
-  });
+  return formatExactReceiptTimestamp(value);
 }
 
 function getIconTheme(category: string, network?: string) {
@@ -223,11 +253,17 @@ export function HistoryShell({ initialTransactions }: { initialTransactions?: Tr
   const [loading, setLoading] = useState(!initialTransactions);
   const [errorMessage, setErrorMessage] = useState("");
   const [copied, setCopied] = useState("");
+  const [receiptBusy, setReceiptBusy] = useState<"share" | "download" | null>(null);
+  const [receiptNotice, setReceiptNotice] = useState("");
 
   function goHome() {
     if (window.location.pathname === "/app") window.dispatchEvent(new CustomEvent("app-tab-change", { detail: "home" }));
     else router.push("/app");
   }
+
+  useEffect(() => {
+    void preloadAllDataPlans();
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -289,6 +325,8 @@ export function HistoryShell({ initialTransactions }: { initialTransactions?: Tr
             phone_number: string | null;
             account_number: string | null;
             network: string | null;
+            provider_reference: string | null;
+            provider_response: Record<string, unknown>;
             plan_code: string | null;
             plan_label: string | null;
             token?: string;
@@ -367,6 +405,8 @@ export function HistoryShell({ initialTransactions }: { initialTransactions?: Tr
             phone_number: transaction.phone_number,
             account_number: transaction.account_number,
             network: transaction.network,
+            provider_reference: transaction.provider_reference || null,
+            provider_response: pr,
             plan_code: (transaction.metadata?.plan_code as string) || null,
             plan_label: (transaction.metadata?.plan_label as string) || null,
             token: token || undefined,
@@ -421,8 +461,18 @@ export function HistoryShell({ initialTransactions }: { initialTransactions?: Tr
             const customerName = typeof entry.metadata?.customer_name === "string" ? entry.metadata.customer_name : purchaseTransaction?.customerName || undefined;
             const billerName = typeof entry.metadata?.disco === "string" ? entry.metadata.disco : purchaseTransaction?.billerName || undefined;
 
+            const planCode =
+              typeof entry.metadata?.plan_code === "string"
+                ? entry.metadata.plan_code
+                : purchaseTransaction?.plan_code || undefined;
+            const reference =
+              purchaseTransaction?.provider_reference ||
+              (typeof entry.metadata?.provider_reference === "string" ? entry.metadata.provider_reference : "") ||
+              String(entry.id);
+
             return {
               id: entry.id,
+              reference,
               type: purchaseTransaction?.transaction_type || (planLabel ? "data" : entry.entry_type),
               label: planLabel || entry.description || entry.entry_type,
               amount: Math.abs(Number(entry.amount_kobo || 0)) / 100,
@@ -431,8 +481,10 @@ export function HistoryShell({ initialTransactions }: { initialTransactions?: Tr
               currency: "NGN",
               metadata: entry.metadata || {},
               phoneNumber: purchaseTransaction?.phone_number || undefined,
-              network: purchaseTransaction?.network || undefined,
+              network: purchaseTransaction?.network || (entry.metadata?.network as string | undefined) || undefined,
               accountNumber: purchaseTransaction?.account_number || undefined,
+              planCode,
+              providerResponse: purchaseTransaction?.provider_response,
               token,
               units,
               customerName,
@@ -447,8 +499,10 @@ export function HistoryShell({ initialTransactions }: { initialTransactions?: Tr
           .filter((transaction) => !transactionIds.has(Number(transaction.id)))
           .map((transaction) => {
             const parsed = transactionsById.get(Number(transaction.id));
+            const ref = transaction.provider_reference || `ABBA-${transaction.id}`;
             return {
-              id: transaction.provider_reference || `ABBA-${transaction.id}`,
+              id: ref,
+              reference: ref,
               type: transaction.transaction_type || "purchase",
               label: typeof transaction.metadata?.plan_label === "string"
                 ? transaction.metadata.plan_label
@@ -461,6 +515,8 @@ export function HistoryShell({ initialTransactions }: { initialTransactions?: Tr
               phoneNumber: transaction.phone_number || undefined,
               accountNumber: transaction.account_number || undefined,
               network: transaction.network || undefined,
+              planCode: parsed?.plan_code || undefined,
+              providerResponse: parsed?.provider_response,
               token: parsed?.token,
               units: parsed?.units,
               customerName: parsed?.customerName,
@@ -514,7 +570,6 @@ export function HistoryShell({ initialTransactions }: { initialTransactions?: Tr
 
   return (
     <main className={`min-h-screen transition-colors duration-200 antialiased pb-32 ${isDark ? "bg-[#0b0e14] text-white" : "bg-[#f8fafc] text-slate-900"}`}>
-      <WebDesktopSidebar active="history" />
       <WebDesktopSidebar active="history" />
 
       <div className="mx-auto w-full max-w-md px-4 pt-3 space-y-4">
@@ -702,7 +757,14 @@ export function HistoryShell({ initialTransactions }: { initialTransactions?: Tr
       </div>
 
       {/* Transaction Detail Bottom Sheet */}
-      {selected && (
+      {selected && (() => {
+        const isDataSelected = transactionCategory(selected) === "Data Bundles" || selected.type === "data";
+        const selectedDataDetails = isDataSelected ? getDataDetailsForTx(selected) : null;
+        const selectedStatus = normalizedStatus(selected.status);
+        const selectedRef = String(selected.reference || selected.id || "N/A");
+        const selectedTimestamp = displayDate(selected.date);
+
+        return (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/70 p-0 backdrop-blur-xs">
           <div className={`w-full max-w-md rounded-t-[28px] border-t p-5 shadow-xl transition-colors ${
             isDark ? "bg-[#1C1F29] border-[#222634] text-white" : "bg-white border-slate-200 text-slate-900"
@@ -714,7 +776,10 @@ export function HistoryShell({ initialTransactions }: { initialTransactions?: Tr
               </h2>
               <button
                 type="button"
-                onClick={() => setSelected(null)}
+                onClick={() => {
+                  setSelected(null);
+                  setReceiptNotice("");
+                }}
                 aria-label="Close modal"
                 className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors cursor-pointer ${
                   isDark ? "bg-[#262A34] text-slate-400 hover:text-white" : "bg-slate-100 text-slate-500 hover:text-slate-800"
@@ -726,32 +791,94 @@ export function HistoryShell({ initialTransactions }: { initialTransactions?: Tr
               </button>
             </div>
 
-            {transactionCategory(selected) !== "Data Bundles" && selected.type !== "data" && (
-            <div className={`my-3 rounded-2xl border p-4 text-center ${
-              isDark ? "bg-[#181B25] border-[#222634]" : "bg-slate-50 border-slate-200"
-            }`}>
-              <span className={`text-[10px] font-bold uppercase tracking-wider ${isDark ? "text-slate-400" : "text-slate-500"}`}>Total Amount</span>
-              <p className={`mt-0.5 font-mono text-2xl font-black ${
-                isCreditTransaction(selected) ? "text-emerald-500" : isDark ? "text-white" : "text-slate-900"
+            {isDataSelected && selectedDataDetails ? (
+              <div className={`my-3 rounded-2xl border p-4 text-center ${
+                isDark ? "bg-[#181B25] border-[#222634]" : "bg-slate-50 border-slate-200"
               }`}>
-                {isCreditTransaction(selected) ? "+" : "-"}{formatNaira(Number(selected.amount || 0))}
-              </p>
-            </div>
-          )}
+                <span className={`text-[10px] font-bold uppercase tracking-wider ${isDark ? "text-slate-400" : "text-slate-500"}`}>
+                  {selectedDataDetails.network} DATA BUNDLE
+                </span>
+                <p className={`mt-1 text-xl font-extrabold ${isDark ? "text-white" : "text-slate-900"}`}>
+                  {selectedDataDetails.headline}
+                </p>
+                <div className="mt-2 flex items-center justify-center gap-2 flex-wrap">
+                  <span className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
+                    selectedStatus === "success"
+                      ? "bg-emerald-500/15 text-emerald-500"
+                      : selectedStatus === "pending"
+                        ? "bg-amber-500/15 text-amber-500"
+                        : "bg-rose-500/15 text-rose-500"
+                  }`}>
+                    {selectedStatus === "success" ? "Bundle Delivered" : selectedStatus === "pending" ? "Delivery In Progress" : "Delivery Failed"}
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div className={`my-3 rounded-2xl border p-4 text-center ${
+                isDark ? "bg-[#181B25] border-[#222634]" : "bg-slate-50 border-slate-200"
+              }`}>
+                <span className={`text-[10px] font-bold uppercase tracking-wider ${isDark ? "text-slate-400" : "text-slate-500"}`}>Total Amount</span>
+                <p className={`mt-0.5 font-mono text-2xl font-black ${
+                  isCreditTransaction(selected) ? "text-emerald-500" : isDark ? "text-white" : "text-slate-900"
+                }`}>
+                  {isCreditTransaction(selected) ? "+" : "-"}{formatNaira(Number(selected.amount || 0))}
+                </p>
+              </div>
+            )}
 
-            <div className={`space-y-2 rounded-2xl border p-3.5 text-xs ${
+            <div className={`space-y-2.5 rounded-2xl border p-3.5 text-xs ${
               isDark ? "bg-[#181B25] border-[#222634]" : "bg-slate-50 border-slate-200"
             }`}>
-              <div className="flex justify-between items-center">
+              <div className="flex justify-between items-center gap-3">
                 <span className={isDark ? "text-slate-400" : "text-slate-500"}>Reference</span>
-                <span className={`font-mono font-bold ${isDark ? "text-white" : "text-slate-900"}`}>{String(selected.id)}</span>
+                <button
+                  type="button"
+                  onClick={() => void copyText(selectedRef, "ref")}
+                  className={`font-mono font-bold text-right break-all cursor-pointer ${isDark ? "text-white hover:text-blue-400" : "text-slate-900 hover:text-blue-600"}`}
+                >
+                  {selectedRef} {copied === "ref" ? "✓" : ""}
+                </button>
               </div>
-              <div className="flex justify-between">
-                <span className={isDark ? "text-slate-400" : "text-slate-500"}>Service</span>
-                <span className={`font-bold ${isDark ? "text-white" : "text-slate-900"}`}>{displayTitle(selected)}</span>
+
+              {isDataSelected && selectedDataDetails ? (
+                <>
+                  <div className="flex justify-between gap-3">
+                    <span className={isDark ? "text-slate-400" : "text-slate-500"}>Data Plan</span>
+                    <span className={`font-bold text-right ${isDark ? "text-white" : "text-slate-900"}`}>
+                      {selectedDataDetails.planDisplay}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-3">
+                    <span className={isDark ? "text-slate-400" : "text-slate-500"}>Bundle Type</span>
+                    <span className={`font-bold text-right ${isDark ? "text-white" : "text-slate-900"}`}>
+                      {selectedDataDetails.bundleType}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-3">
+                    <span className={isDark ? "text-slate-400" : "text-slate-500"}>Duration</span>
+                    <span className={`font-bold text-right ${isDark ? "text-emerald-400" : "text-emerald-600"}`}>
+                      {selectedDataDetails.duration}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <div className="flex justify-between gap-3">
+                  <span className={isDark ? "text-slate-400" : "text-slate-500"}>Service</span>
+                  <span className={`font-bold text-right ${isDark ? "text-white" : "text-slate-900"}`}>{displayTitle(selected)}</span>
+                </div>
+              )}
+
+              <div className="flex justify-between gap-3">
+                <span className={isDark ? "text-slate-400" : "text-slate-500"}>Status</span>
+                <span className={`font-bold uppercase ${
+                  selectedStatus === "success" ? "text-emerald-500" : selectedStatus === "pending" ? "text-amber-500" : "text-rose-500"
+                }`}>
+                  {selectedStatus === "success" ? "SUCCESSFUL" : selectedStatus.toUpperCase()}
+                </span>
               </div>
+
               {recipientPhone(selected) && (
-                <div className="flex justify-between">
+                <div className="flex justify-between gap-3">
                   <span className={isDark ? "text-slate-400" : "text-slate-500"}>Recipient</span>
                   <span className="font-mono font-bold text-blue-500">{recipientPhone(selected)}</span>
                 </div>
@@ -787,11 +914,91 @@ export function HistoryShell({ initialTransactions }: { initialTransactions?: Tr
                   <span className={`font-bold ${isDark ? "text-white" : "text-slate-900"}`}>{selected.customerName}</span>
                 </div>
               )}
-              <div className="flex justify-between">
-                <span className={isDark ? "text-slate-400" : "text-slate-500"}>Date</span>
-                <span className={isDark ? "text-slate-300" : "text-slate-700"}>{displayDate(selected.date)}</span>
+              <div className="flex justify-between gap-3">
+                <span className={isDark ? "text-slate-400" : "text-slate-500"}>Date &amp; Time</span>
+                <span className={`font-semibold text-right ${isDark ? "text-slate-300" : "text-slate-700"}`}>{selectedTimestamp}</span>
               </div>
             </div>
+
+            {receiptNotice && (
+              <p className="mt-2.5 text-center text-[11px] font-semibold text-emerald-500">{receiptNotice}</p>
+            )}
+
+            {isDataSelected && selectedDataDetails && (
+              <div className="mt-3 grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={receiptBusy !== null}
+                  onClick={async () => {
+                    try {
+                      setReceiptBusy("share");
+                      setReceiptNotice("");
+                      const mode = await shareDataReceiptImage({
+                        network: selectedDataDetails.network,
+                        headline: selectedDataDetails.headline,
+                        planDisplay: selectedDataDetails.planDisplay,
+                        bundleType: selectedDataDetails.bundleType,
+                        duration: selectedDataDetails.duration,
+                        recipient: recipientPhone(selected) || "N/A",
+                        reference: selectedRef,
+                        timestamp: selectedTimestamp,
+                        status: selectedStatus,
+                      });
+                      setReceiptNotice(mode === "shared" ? "Receipt image shared!" : "Receipt image downloaded!");
+                    } catch (err) {
+                      if (!(err instanceof Error && err.name === "AbortError")) {
+                        setReceiptNotice("Could not share receipt image.");
+                      }
+                    } finally {
+                      setReceiptBusy(null);
+                    }
+                  }}
+                  className={`flex h-11 items-center justify-center gap-1.5 rounded-xl border text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                    isDark
+                      ? "bg-[#181B25] border-[#222634] text-slate-200 hover:bg-[#1e2330]"
+                      : "bg-slate-100 border-slate-200 text-slate-800 hover:bg-slate-200"
+                  }`}
+                >
+                  <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z" />
+                  </svg>
+                  <span>{receiptBusy === "share" ? "Preparing..." : "Share Image"}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={receiptBusy !== null}
+                  onClick={async () => {
+                    try {
+                      setReceiptBusy("download");
+                      setReceiptNotice("");
+                      await downloadDataReceiptImage({
+                        network: selectedDataDetails.network,
+                        headline: selectedDataDetails.headline,
+                        planDisplay: selectedDataDetails.planDisplay,
+                        bundleType: selectedDataDetails.bundleType,
+                        duration: selectedDataDetails.duration,
+                        recipient: recipientPhone(selected) || "N/A",
+                        reference: selectedRef,
+                        timestamp: selectedTimestamp,
+                        status: selectedStatus,
+                      });
+                      setReceiptNotice("Receipt image downloaded!");
+                    } catch {
+                      setReceiptNotice("Could not download receipt image.");
+                    } finally {
+                      setReceiptBusy(null);
+                    }
+                  }}
+                  className="flex h-11 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-xs font-bold text-white transition-colors cursor-pointer shadow-xs disabled:opacity-50"
+                >
+                  <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+                  </svg>
+                  <span>{receiptBusy === "download" ? "Saving..." : "Download Image"}</span>
+                </button>
+              </div>
+            )}
 
             {(selected.token || transactionCategory(selected) === "Electricity" || selected.type === "electricity") && (
               <button
@@ -808,14 +1015,18 @@ export function HistoryShell({ initialTransactions }: { initialTransactions?: Tr
 
             <button
               type="button"
-              onClick={() => setSelected(null)}
+              onClick={() => {
+                setSelected(null);
+                setReceiptNotice("");
+              }}
               className="mt-2 w-full h-11 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
             >
               Close
             </button>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       <WebBottomNav active="history" />
     </main>

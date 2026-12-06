@@ -12,6 +12,13 @@ import { safeErrorMessage, sanitizeServiceMessage } from "@/lib/userFeedback";
 import { WebBottomNav } from "@/components/navigation/WebBottomNav";
 import { WebDesktopSidebar } from "@/components/navigation/WebDesktopSidebar";
 import { useThemeMode } from "@/lib/theme";
+import {
+  downloadDataReceiptImage,
+  extractPlanDuration,
+  formatExactReceiptTimestamp,
+  resolveDataBundleDetails,
+  shareDataReceiptImage,
+} from "@/lib/dataReceiptImage";
 
 type Network = "MTN" | "AIRTEL" | "GLO" | "9MOBILE";
 type Category = "GENERAL" | "SME" | "GIFTING" | "DIRECT";
@@ -38,10 +45,14 @@ type PurchaseStatus = "success" | "pending" | "failed";
 type Receipt = {
   status: PurchaseStatus;
   message: string;
-  reference?: string;
+  reference: string;
   label: string;
+  headline: string;
+  bundleType: string;
+  duration: string;
   network: Network;
   phone: string;
+  timestamp: string;
 };
 
 function normalizePurchaseStatus(status?: string): PurchaseStatus {
@@ -66,21 +77,20 @@ function parsePlanInfo(rawLabel: string, fallbackValidity?: string): ParsedPlanI
 
   let capacity = "";
   if (speedMatch) {
-    capacity = `${speedMatch[1]} ${speedMatch[2].toUpperCase()}`;
+    capacity = `${speedMatch[1].replace(/\.0+$/, "")} ${speedMatch[2].toUpperCase()}`;
   } else if (sizeMatch) {
-    capacity = `${sizeMatch[1]} ${sizeMatch[2].toUpperCase()}`;
+    capacity = `${sizeMatch[1].replace(/\.0+$/, "")}${sizeMatch[2].toUpperCase()}`;
   } else {
     const underscoreMatch = label.match(/(\d+)\s*(mb|gb)/i);
     if (underscoreMatch) {
-      capacity = `${underscoreMatch[1]} ${underscoreMatch[2].toUpperCase()}`;
+      capacity = `${underscoreMatch[1]}${underscoreMatch[2].toUpperCase()}`;
     } else {
       capacity = label.replace(/[_-]/g, " ").split(/\s+/).slice(0, 2).join(" ") || "Data";
     }
   }
 
-  const valMatch = label.match(/(\d+\s*(?:day|days|month|months|hrs|hours|wk|wks|weeks?))/i);
-  let validity = valMatch ? valMatch[0] : (fallbackValidity && fallbackValidity !== "Available" ? fallbackValidity : "30 Days");
-  validity = validity.replace(/(\d+)\s*days?/i, (_m, d) => `${d} ${d === "1" ? "Day" : "Days"}`);
+  const extractedDuration = extractPlanDuration(label, fallbackValidity);
+  const validity = extractedDuration || "30 Days";
 
   let tag: string | null = null;
   if (/awoof/i.test(label)) tag = "AWOOF";
@@ -105,13 +115,19 @@ const categories: Array<{ id: Category; label: string }> = [
   { id: "DIRECT", label: "Direct" },
 ];
 
-const PLAN_CACHE_TTL_MS = 15 * 60 * 1000;
+const PLAN_CACHE_TTL_MS = 5 * 60 * 1000;
 const planCache = new Map<Network, { plans: Plan[]; expiresAt: number }>();
 const planRequests = new Map<Network, Promise<Plan[]>>();
+
+export function invalidateDataPlanCache(network?: Network) {
+  if (network) planCache.delete(network);
+  else planCache.clear();
+}
 
 export function getCachedPlans(network: Network): Plan[] | null {
   const cached = planCache.get(network);
   if (cached && cached.expiresAt > Date.now()) return cached.plans;
+  if (cached) planCache.delete(network);
   return null;
 }
 
@@ -193,6 +209,8 @@ export function DataPurchaseShell() {
   const isExecutingRef = useRef(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [receipt, setReceipt] = useState<Receipt | null>(null);
+  const [receiptBusy, setReceiptBusy] = useState<"share" | "download" | null>(null);
+  const [receiptNotice, setReceiptNotice] = useState("");
   const [showCheckout, setShowCheckout] = useState(false);
   const [idempotencyKey, setIdempotencyKey] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
@@ -238,6 +256,16 @@ export function DataPurchaseShell() {
   }, [reloadKey]);
 
   useEffect(() => {
+    function handleVisibility() {
+      if (document.visibilityState === "visible" && !getCachedPlans(network)) {
+        setReloadKey((k) => k + 1);
+      }
+    }
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => document.removeEventListener("visibilitychange", handleVisibility);
+  }, [network]);
+
+  useEffect(() => {
     let cancelled = false;
     loadCachedPlans(network)
       .then((loaded) => {
@@ -252,13 +280,17 @@ export function DataPurchaseShell() {
         setLoading(false);
 
         const inCurrentCat = sorted.filter((p) => (p.category || "GENERAL").toUpperCase() === category);
-        if (inCurrentCat.length > 0) {
-          setSelectedPlan(inCurrentCat[0]);
-        } else if (sorted.length > 0) {
-          setSelectedPlan(sorted[0]);
-        } else {
-          setSelectedPlan(null);
-        }
+        setSelectedPlan((prev) => {
+          if (prev) {
+            const refreshedSame =
+              inCurrentCat.find((p) => p.code === prev.code) ||
+              sorted.find((p) => p.code === prev.code);
+            if (refreshedSame) return refreshedSame;
+          }
+          if (inCurrentCat.length > 0) return inCurrentCat[0];
+          if (sorted.length > 0) return sorted[0];
+          return null;
+        });
       })
       .catch((err) => {
         if (cancelled) return;
@@ -327,6 +359,16 @@ export function DataPurchaseShell() {
       });
 
       const status = normalizePurchaseStatus(purchaseRes.status);
+      if (status === "failed") {
+        throw new Error(sanitizeServiceMessage(purchaseRes.message || "Data purchase failed.") || "Data purchase failed.");
+      }
+      const bundleDetails = resolveDataBundleDetails({
+        rawLabel: selectedPlan.label,
+        category: selectedPlan.category || category,
+        fallbackDuration: selectedPlan.validityPeriod,
+        network,
+      });
+      setReceiptNotice("");
       setReceipt({
         status,
         message: sanitizeServiceMessage(purchaseRes.message || (
@@ -335,15 +377,26 @@ export function DataPurchaseShell() {
             : "Data purchase successful!"
         )) || "Data purchase status is being checked.",
         reference: purchaseRes.reference || `DATA-${Date.now()}`,
-        label: selectedPlan.label,
+        label: bundleDetails.planDisplay,
+        headline: bundleDetails.headline,
+        bundleType: bundleDetails.bundleType,
+        duration: bundleDetails.duration,
         network,
         phone,
+        timestamp: formatExactReceiptTimestamp(new Date()),
       });
       setShowCheckout(false);
       setPin("");
       setReloadKey((k) => k + 1);
     } catch (err: unknown) {
-      setErrorMessage(safeErrorMessage(err, "An error occurred.") || "Biometric authentication failed.");
+      const msg = safeErrorMessage(err, "An error occurred.") || "Biometric authentication failed.";
+      setErrorMessage(msg);
+      const lowerMsg = msg.toLowerCase();
+      if (!lowerMsg.includes("being checked") && !lowerMsg.includes("already being processed")) {
+        setIdempotencyKey(crypto.randomUUID());
+      }
+      invalidateDataPlanCache(network);
+      setReloadKey((k) => k + 1);
     } finally {
       isExecutingRef.current = false;
       setPurchasing(false);
@@ -372,6 +425,16 @@ export function DataPurchaseShell() {
       });
 
       const status = normalizePurchaseStatus(purchaseRes.status);
+      if (status === "failed") {
+        throw new Error(sanitizeServiceMessage(purchaseRes.message || "Data purchase failed.") || "Data purchase failed.");
+      }
+      const bundleDetails = resolveDataBundleDetails({
+        rawLabel: selectedPlan.label,
+        category: selectedPlan.category || category,
+        fallbackDuration: selectedPlan.validityPeriod,
+        network,
+      });
+      setReceiptNotice("");
       setReceipt({
         status,
         message: sanitizeServiceMessage(purchaseRes.message || (
@@ -380,16 +443,28 @@ export function DataPurchaseShell() {
             : "Data purchase successful!"
         )) || "Data purchase status is being checked.",
         reference: purchaseRes.reference || `DATA-${Date.now()}`,
-        label: selectedPlan.label,
+        label: bundleDetails.planDisplay,
+        headline: bundleDetails.headline,
+        bundleType: bundleDetails.bundleType,
+        duration: bundleDetails.duration,
         network,
         phone,
+        timestamp: formatExactReceiptTimestamp(new Date()),
       });
       setShowCheckout(false);
       setPin("");
       setReloadKey((k) => k + 1);
     } catch (err: unknown) {
-      setErrorMessage(safeErrorMessage(err, "An error occurred.") || "Purchase could not be completed.");
+      const msg = safeErrorMessage(err, "An error occurred.") || "Purchase could not be completed.";
+      setErrorMessage(msg);
+      const lowerMsg = msg.toLowerCase();
+      if (!lowerMsg.includes("being checked") && !lowerMsg.includes("already being processed")) {
+        setIdempotencyKey(crypto.randomUUID());
+      }
+      invalidateDataPlanCache(network);
+      setReloadKey((k) => k + 1);
     } finally {
+      isExecutingRef.current = false;
       setPurchasing(false);
     }
   }
@@ -909,10 +984,10 @@ export function DataPurchaseShell() {
         </div>
       )}
 
-      {/* Transaction Receipt Modal */}
+      {/* Transaction Receipt Modal (Price Hidden — Shows Bundle Type, Duration & Exact Timestamp) */}
       {receipt && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
-          <div className={`w-full max-w-sm rounded-3xl border p-6 text-center shadow-2xl transition-colors ${
+          <div className={`w-full max-w-sm rounded-3xl border p-5 sm:p-6 text-center shadow-2xl transition-colors ${
             isDark ? "bg-[#141721] border-[#222634] text-white" : "bg-white border-slate-200 text-slate-900"
           }`}>
             <div className={`mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-full ${
@@ -937,42 +1012,136 @@ export function DataPurchaseShell() {
             </div>
 
             <h3 className={`text-lg font-extrabold ${isDark ? "text-white" : "text-slate-900"}`}>
-              {receipt.status === "pending" ? "Transaction Pending" : receipt.status === "failed" ? "Transaction Failed" : "Transaction Successful!"}
+              {receipt.network} {receipt.headline}
             </h3>
-            <p className={`mt-1 text-xs ${isDark ? "text-slate-400" : "text-slate-500"}`}>
-              {receipt.message}
-            </p>
+            <span className={`mt-1.5 inline-block rounded-full px-3 py-0.5 text-[11px] font-bold ${
+              receipt.status === "pending"
+                ? "bg-amber-500/15 text-amber-500"
+                : receipt.status === "failed"
+                  ? "bg-rose-500/15 text-rose-500"
+                  : "bg-emerald-500/15 text-emerald-500"
+            }`}>
+              {receipt.status === "pending" ? "Delivery In Progress" : receipt.status === "failed" ? "Delivery Failed" : "Bundle Delivered"}
+            </span>
 
-            <div className={`mt-4 rounded-2xl border p-3.5 text-left space-y-2 text-xs ${
+            <div className={`mt-4 rounded-2xl border p-3.5 text-left space-y-2.5 text-xs ${
               isDark ? "bg-[#0b0e14] border-[#1e2330]" : "bg-slate-50 border-slate-200"
             }`}>
-              <div className="flex justify-between">
-                <span className={isDark ? "text-slate-400" : "text-slate-500"}>Carrier</span>
-                <span className="font-bold">{receipt.network}</span>
+              <div className="flex justify-between gap-3">
+                <span className={isDark ? "text-slate-400" : "text-slate-500"}>Data Plan</span>
+                <span className={`font-bold text-right ${isDark ? "text-white" : "text-slate-900"}`}>{receipt.label}</span>
               </div>
-              <div className="flex justify-between">
-                <span className={isDark ? "text-slate-400" : "text-slate-500"}>Data Bundle</span>
-                <span className="font-bold">{receipt.label}</span>
+              <div className="flex justify-between gap-3">
+                <span className={isDark ? "text-slate-400" : "text-slate-500"}>Bundle Type</span>
+                <span className={`font-bold text-right ${isDark ? "text-white" : "text-slate-900"}`}>{receipt.bundleType}</span>
               </div>
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-3">
+                <span className={isDark ? "text-slate-400" : "text-slate-500"}>Duration</span>
+                <span className={`font-bold text-right ${isDark ? "text-emerald-400" : "text-emerald-600"}`}>{receipt.duration}</span>
+              </div>
+              <div className="flex justify-between gap-3">
                 <span className={isDark ? "text-slate-400" : "text-slate-500"}>Recipient</span>
-                <span className="font-mono font-bold">{receipt.phone}</span>
+                <span className="font-mono font-bold text-blue-500">{receipt.phone}</span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className={isDark ? "text-slate-400" : "text-slate-500"}>Date &amp; Time</span>
+                <span className={`font-semibold text-right ${isDark ? "text-slate-200" : "text-slate-800"}`}>{receipt.timestamp}</span>
               </div>
               {receipt.reference && (
-                <div className="flex justify-between pt-1.5 border-t ">
-                  <span className={isDark ? "text-slate-400" : "text-slate-500"}>Ref</span>
-                  <span className="font-mono text-[10px] text-blue-500">{receipt.reference}</span>
+                <div className={`flex justify-between gap-3 pt-2 border-t ${isDark ? "border-[#1e2330]" : "border-slate-200"}`}>
+                  <span className={isDark ? "text-slate-400" : "text-slate-500"}>Reference</span>
+                  <span className="font-mono text-[11px] font-bold text-blue-500 break-all text-right">{receipt.reference}</span>
                 </div>
               )}
+            </div>
+
+            {receiptNotice && (
+              <p className="mt-2.5 text-[11px] font-semibold text-emerald-500">{receiptNotice}</p>
+            )}
+
+            {/* Share as Image & Download Image Buttons (Strictly No Price) */}
+            <div className="mt-4 grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={receiptBusy !== null}
+                onClick={async () => {
+                  try {
+                    setReceiptBusy("share");
+                    setReceiptNotice("");
+                    const mode = await shareDataReceiptImage({
+                      network: receipt.network,
+                      headline: receipt.headline,
+                      planDisplay: receipt.label,
+                      bundleType: receipt.bundleType,
+                      duration: receipt.duration,
+                      recipient: receipt.phone,
+                      reference: receipt.reference,
+                      timestamp: receipt.timestamp,
+                      status: receipt.status,
+                    });
+                    setReceiptNotice(mode === "shared" ? "Receipt image shared!" : "Receipt image downloaded!");
+                  } catch (err) {
+                    if (!(err instanceof Error && err.name === "AbortError")) {
+                      setReceiptNotice("Could not share receipt image.");
+                    }
+                  } finally {
+                    setReceiptBusy(null);
+                  }
+                }}
+                className={`flex h-10 items-center justify-center gap-1.5 rounded-xl border text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                  isDark
+                    ? "bg-[#181B25] border-[#222634] text-slate-200 hover:bg-[#1e2330]"
+                    : "bg-slate-100 border-slate-200 text-slate-800 hover:bg-slate-200"
+                }`}
+              >
+                <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z" />
+                </svg>
+                <span>{receiptBusy === "share" ? "Preparing..." : "Share Image"}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={receiptBusy !== null}
+                onClick={async () => {
+                  try {
+                    setReceiptBusy("download");
+                    setReceiptNotice("");
+                    await downloadDataReceiptImage({
+                      network: receipt.network,
+                      headline: receipt.headline,
+                      planDisplay: receipt.label,
+                      bundleType: receipt.bundleType,
+                      duration: receipt.duration,
+                      recipient: receipt.phone,
+                      reference: receipt.reference,
+                      timestamp: receipt.timestamp,
+                      status: receipt.status,
+                    });
+                    setReceiptNotice("Receipt image downloaded!");
+                  } catch {
+                    setReceiptNotice("Could not download receipt image.");
+                  } finally {
+                    setReceiptBusy(null);
+                  }
+                }}
+                className="flex h-10 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+                </svg>
+                <span>{receiptBusy === "download" ? "Saving..." : "Download Image"}</span>
+              </button>
             </div>
 
             <button
               type="button"
               onClick={() => {
                 setReceipt(null);
+                setReceiptNotice("");
                 goHome();
               }}
-              className="mt-5 w-full h-11 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-md transition active:scale-95 cursor-pointer"
+              className="mt-2.5 w-full h-11 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-md transition active:scale-95 cursor-pointer"
             >
               Done
             </button>
