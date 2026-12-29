@@ -116,6 +116,12 @@ Mobile data plan sizes are normalized for customers (for example, `2000 MB` disp
 
 Mobile plan overrides are scoped by both network and source provider. **Admin → VTU Services** lets super admins switch between VTUGATE and ALRAHUZDATA and manage each catalog independently. Customer data purchases currently use ALRAHUZDATA; VTUGATE overrides are isolated until a VTUGATE data-purchase integration is enabled.
 
+## SMSHikasub VTU provider setup
+
+The SMSHikasub API key must be stored as the `SMSHIKASUB_API_KEY` Supabase Edge Function secret; never put it in `.env.local`, browser code, source control, or chat. Apply migrations and deploy `admin-settings`, `data-services`, `data-purchase`, `purchase-airtime`, `cable-services`, `cable-purchase`, `electricity-services`, and `electricity-purchase` before selecting SMSHikasub for any service in Admin Settings.
+
+SMSHikasub's current documentation shows static data and cable plan tables rather than a live catalog endpoint. The app uses those documented plan IDs and prices as an initial catalog; refresh them against the provider portal before relying on them. The documented API does not include transaction requery endpoints, so ambiguous purchase outcomes are left pending for manual reconciliation and are never retried automatically.
+
 ## Admin access
 
 Create an administrator in Supabase Authentication, then set trusted app metadata:
@@ -124,7 +130,16 @@ Create an administrator in Supabase Authentication, then set trusted app metadat
 { "admin_role": "super_admin" }
 ```
 
-Open `/admin/login`. The admin portal rejects accounts without the `super_admin` app-metadata role. Do not store this role in editable user metadata.
+For a support-only administrator, set:
+
+```json
+{ "admin_role": "support_admin" }
+```
+
+Open `/admin/login`. Support admins are limited to Deposits, Transactions, VTU
+Services, and Support Cases. Other admin sections and privileged VTU plan
+changes remain restricted to super admins. Do not store these roles in editable
+user metadata.
 
 See the repository's [Admin Guide](../admin.md) for a description of admin
 sections, workflows, and operating guidance.

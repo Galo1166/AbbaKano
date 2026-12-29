@@ -561,12 +561,15 @@ export default function SettingsPage() {
           <div>
             <h2 className="font-bold text-base text-on-surface mb-1">Purchase Provider Routing</h2>
             <p className="text-xs sm:text-sm text-on-surface-variant">
-              Choose the provider independently for customer airtime and data purchases. Routing changes require an audit reason and do not automatically fail over.
+              Choose the provider independently for airtime, data, electricity, and cable TV. Routing changes require an audit reason and do not automatically fail over.
             </p>
           </div>
           {([
             ["airtimeProviderPrimary", "Airtime provider"],
             ["dataProviderPrimary", "Data provider"],
+            ["electricityProviderPrimary", "Electricity provider"],
+            ["cableProviderPrimary", "Cable TV provider"],
+            ["educationProviderPrimary", "Education PIN provider"],
           ] as const).map(([key, label]) => (
             <div key={key} className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
               <label htmlFor={key} className="text-sm font-semibold text-on-surface">{label}</label>
@@ -580,13 +583,26 @@ export default function SettingsPage() {
                 }
                 className="h-11 px-3 bg-surface-container-low rounded-xl text-sm text-on-surface outline-none border border-outline-variant/30 focus:border-primary"
               >
-                <option value="ALRAHUZDATA">ALRAHUZDATA</option>
-                <option value="BILALSADASUB">BilalSadaSub</option>
+                {(key === "airtimeProviderPrimary" || key === "dataProviderPrimary"
+                  ? [
+                    ["ALRAHUZDATA", "ALRAHUZDATA"],
+                    ["BILALSADASUB", "BilalSadaSub"],
+                      ["SMSHIKASUB", "SMSHikasub"],
+                  ]
+                  : key === "educationProviderPrimary"
+                    ? [["ALRAHUZDATA", "ALRAHUZDATA"]]
+                      : [["VTUGATE", "VTUGATE"], ["SMSHIKASUB", "SMSHikasub"]]
+                ).map(([value, name]) => (
+                  <option key={value} value={value}>{name}</option>
+                ))}
+                {(key === "airtimeProviderPrimary" || key === "dataProviderPrimary") && (
+                  <option value="MONNIFY">Monnify</option>
+                )}
               </select>
             </div>
           ))}
           <p className="text-xs text-on-surface-variant border-t border-outline-variant/20 pt-4">
-            BilalSadaSub routing is available only after its API token is configured as a Supabase Edge Function secret.
+            SMSHikasub routing requires the SMSHIKASUB_API_KEY Supabase Edge Function secret. Monnify routing requires its API key, secret key, and contract code as server-side secrets. Provider selection does not enable automatic failover.
           </p>
         </div>
       )}

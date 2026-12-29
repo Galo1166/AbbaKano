@@ -198,8 +198,11 @@ export interface SystemSettings {
   maxSingleManualCredit: number;
   vtuGatewayPrimary: string;
   vtuGatewayFallback: string;
-  airtimeProviderPrimary: "ALRAHUZDATA" | "BILALSADASUB";
-  dataProviderPrimary: "ALRAHUZDATA" | "BILALSADASUB";
+  airtimeProviderPrimary: "ALRAHUZDATA" | "BILALSADASUB" | "MONNIFY" | "SMSHIKASUB";
+  dataProviderPrimary: "ALRAHUZDATA" | "BILALSADASUB" | "MONNIFY" | "SMSHIKASUB";
+  electricityProviderPrimary: "VTUGATE" | "SMSHIKASUB";
+  cableProviderPrimary: "VTUGATE" | "SMSHIKASUB";
+  educationProviderPrimary: "ALRAHUZDATA";
 }
 
 // ─── API Response Wrappers ────────────────────────────────────

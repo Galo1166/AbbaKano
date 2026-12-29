@@ -75,7 +75,7 @@ export default function VtuServicesPage() {
   const [savingPlanId, setSavingPlanId] = useState<number | null>(null);
 
   // Live Provider Data Plans State
-  const [dataProvider, setDataProvider] = useState<"VTUGATE" | "ALRAHUZDATA" | "BILALSADASUB">("VTUGATE");
+  const [dataProvider, setDataProvider] = useState<"VTUGATE" | "ALRAHUZDATA" | "BILALSADASUB" | "MONNIFY" | "SMSHIKASUB">("VTUGATE");
   const [dataNetwork, setDataNetwork] = useState<"MTN" | "AIRTEL" | "GLO" | "9MOBILE">("MTN");
   const [dataCategoryFilter, setDataCategoryFilter] = useState<string>("ALL");
   const [dataSearchQuery, setDataSearchQuery] = useState<string>("");
@@ -725,7 +725,7 @@ export default function VtuServicesPage() {
 
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <span className="text-xs font-semibold text-slate-600">Provider:</span>
-          {(["VTUGATE", "ALRAHUZDATA", "BILALSADASUB"] as const).map((provider) => (
+          {(["VTUGATE", "ALRAHUZDATA", "BILALSADASUB", "MONNIFY", "SMSHIKASUB"] as const).map((provider) => (
             <button
               key={provider}
               type="button"

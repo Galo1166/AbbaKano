@@ -177,6 +177,7 @@ export function ElectricityShell() {
       action: "verify-meter",
       provider,
       meterNumber: rawMeter,
+      meterType,
     })
       .then((res) => {
         if (!active) return;
@@ -193,7 +194,7 @@ export function ElectricityShell() {
       });
 
     return () => { active = false; };
-  }, [provider, meterNumber]);
+  }, [provider, meterNumber, meterType]);
 
   function updateMeterNumber(value: string) {
     const cleaned = value.replace(/\D/g, "").slice(0, 14);
@@ -410,7 +411,16 @@ export function ElectricityShell() {
               <button
                 key={type}
                 type="button"
-                onClick={() => setMeterType(type)}
+                onClick={() => {
+                  if (meterType === type) return;
+                  setMeterType(type);
+                  setCustomerName(null);
+                  setVerifiedSelectionToken(null);
+                  setMeterVerification(
+                    meterNumber.replace(/\D/g, "").length >= 10 ? "checking" : "idle",
+                  );
+                  setMessage("");
+                }}
                 className={`py-2.5 px-2 text-center text-xs font-bold rounded-lg transition-all cursor-pointer whitespace-nowrap truncate ${
                   isActive
                     ? isDark

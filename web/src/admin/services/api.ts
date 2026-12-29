@@ -352,7 +352,7 @@ export async function manageAdminVtuPlans(
 export type PriceOverride = {
   id: string;
   provider: "DSTV" | "GOTV" | "STARTIMES" | "MTN" | "AIRTEL" | "GLO" | "9MOBILE";
-  source_provider: "VTUGATE" | "ALRAHUZDATA" | "BILALSADASUB";
+  source_provider: "VTUGATE" | "ALRAHUZDATA" | "BILALSADASUB" | "MONNIFY" | "SMSHIKASUB";
   plan_code: string;
   price: number;
   enabled: boolean;
@@ -364,7 +364,7 @@ export type PriceOverride = {
 export type ProviderLivePlan = {
   plan_code: string;
   service_id: string;
-  source_provider: "VTUGATE" | "ALRAHUZDATA" | "BILALSADASUB";
+  source_provider: "VTUGATE" | "ALRAHUZDATA" | "BILALSADASUB" | "MONNIFY" | "SMSHIKASUB";
   name: string;
   display_capacity: string | null;
   default_display_capacity: string | null;
