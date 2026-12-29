@@ -57,6 +57,17 @@ const emptyPlanForm: PlanForm = {
   price: "",
 };
 
+function promptAuditReason(action: string): string | null {
+  const input = window.prompt(`Enter an audit reason for ${action} (5–500 characters).`);
+  if (input === null) return null;
+  const reason = input.trim();
+  if (reason.length < 5 || reason.length > 500) {
+    window.alert("Audit reason must be between 5 and 500 characters.");
+    return null;
+  }
+  return reason;
+}
+
 export default function VtuServicesPage() {
   const [isSupportAdmin, setIsSupportAdmin] = useState(false);
   const [dispatches, setDispatches] = useState<Transaction[]>([]);
@@ -87,7 +98,6 @@ export default function VtuServicesPage() {
   const livePlansRequestId = useRef(0);
   const [savingPlanCode, setSavingPlanCode] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
-  const [auditReason, setAuditReason] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -216,11 +226,8 @@ export default function VtuServicesPage() {
 
   async function createPlan(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const reason = auditReason.trim();
-    if (reason.length < 5) {
-      setPlansError("Enter a reason of at least 5 characters for this plan change.");
-      return;
-    }
+    const reason = promptAuditReason("creating this plan");
+    if (!reason) return;
     setCreatingPlan(true);
     setPlansError(null);
     try {
@@ -235,7 +242,6 @@ export default function VtuServicesPage() {
       if (!response.plan) throw new Error("The created plan was not returned.");
       setPlans((current) => [...current, response.plan!].sort((a, b) => a.capacity_mb - b.capacity_mb));
       setPlanForm(emptyPlanForm);
-      setAuditReason("");
     } catch (error) {
       setPlansError(error instanceof Error ? error.message : "Could not create plan.");
     } finally {
@@ -244,11 +250,8 @@ export default function VtuServicesPage() {
   }
 
   async function updatePlan(plan: AdminVtuPlan, changes: Partial<PlanForm> & { enabled?: boolean }) {
-    const reason = auditReason.trim();
-    if (reason.length < 5) {
-      setPlansError("Enter a reason of at least 5 characters for this plan change.");
-      return;
-    }
+    const reason = promptAuditReason("updating this plan");
+    if (!reason) return;
     setSavingPlanId(plan.id);
     setPlansError(null);
     try {
@@ -265,7 +268,6 @@ export default function VtuServicesPage() {
       });
       if (!response.plan) throw new Error("The updated plan was not returned.");
       setPlans((current) => current.map((item) => item.id === plan.id ? response.plan! : item));
-      setAuditReason("");
     } catch (error) {
       setPlansError(error instanceof Error ? error.message : "Could not update plan.");
     } finally {
@@ -275,17 +277,13 @@ export default function VtuServicesPage() {
 
   async function deletePlan(plan: AdminVtuPlan) {
     if (!window.confirm(`Delete ${plan.network} ${plan.capacity} plan?`)) return;
-    const reason = auditReason.trim();
-    if (reason.length < 5) {
-      setPlansError("Enter a reason of at least 5 characters for this plan change.");
-      return;
-    }
+    const reason = promptAuditReason("deleting this plan");
+    if (!reason) return;
     setSavingPlanId(plan.id);
     setPlansError(null);
     try {
       await manageAdminVtuPlans({ action: "delete", id: plan.id, reason });
       setPlans((current) => current.filter((item) => item.id !== plan.id));
-      setAuditReason("");
     } catch (error) {
       setPlansError(error instanceof Error ? error.message : "Could not delete plan.");
     } finally {
@@ -310,11 +308,8 @@ export default function VtuServicesPage() {
 
   async function saveCableOverride(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const reason = auditReason.trim();
-    if (reason.length < 5) {
-      setCableError("Enter a reason of at least 5 characters for this price change.");
-      return;
-    }
+    const reason = promptAuditReason("saving this cable price");
+    if (!reason) return;
     setSavingCable(true);
     setCableError(null);
     try {
@@ -334,7 +329,6 @@ export default function VtuServicesPage() {
         return [...current, res.override!];
       });
       setCableForm({ provider: "DSTV", plan_code: "", price: "" });
-      setAuditReason("");
     } catch (err) {
       setCableError(err instanceof Error ? err.message : "Failed to save price override.");
     } finally {
@@ -345,11 +339,8 @@ export default function VtuServicesPage() {
   async function updateCablePrice(item: CablePriceOverride, newPrice: string) {
     const price = Number(newPrice);
     if (!Number.isFinite(price) || price <= 0 || price === item.price) return;
-    const reason = auditReason.trim();
-    if (reason.length < 5) {
-      setCableError("Enter a reason of at least 5 characters for this price change.");
-      return;
-    }
+    const reason = promptAuditReason("changing this cable price");
+    if (!reason) return;
     setActionCableId(item.id);
     setCableError(null);
     try {
@@ -363,7 +354,6 @@ export default function VtuServicesPage() {
       if (res.override) {
         setCableOverrides((current) => current.map((o) => o.id === item.id ? res.override! : o));
       }
-      setAuditReason("");
     } catch (err) {
       setCableError(err instanceof Error ? err.message : "Failed to update price.");
     } finally {
@@ -373,11 +363,8 @@ export default function VtuServicesPage() {
 
   async function deleteCableOverride(item: CablePriceOverride) {
     if (!window.confirm(`Remove custom price for ${item.provider} (${item.plan_code})?`)) return;
-    const reason = auditReason.trim();
-    if (reason.length < 5) {
-      setCableError("Enter a reason of at least 5 characters for this price change.");
-      return;
-    }
+    const reason = promptAuditReason("removing this cable price override");
+    if (!reason) return;
     setActionCableId(item.id);
     setCableError(null);
     try {
@@ -388,7 +375,6 @@ export default function VtuServicesPage() {
         reason,
       });
       setCableOverrides((current) => current.filter((o) => o.id !== item.id));
-      setAuditReason("");
     } catch (err) {
       setCableError(err instanceof Error ? err.message : "Failed to delete price override.");
     } finally {
@@ -439,11 +425,8 @@ export default function VtuServicesPage() {
       alert("Please enter a valid price in Naira.");
       return;
     }
-    const reason = auditReason.trim();
-    if (reason.length < 5) {
-      setLivePlansError("Enter a reason of at least 5 characters for this price change.");
-      return;
-    }
+    const reason = promptAuditReason("changing this data plan price");
+    if (!reason) return;
     const capacityDraft = (capacityDrafts[plan.plan_code] ?? "").trim();
     const displayCapacity = capacityDraft === (plan.default_display_capacity || "")
       ? null
@@ -479,7 +462,6 @@ export default function VtuServicesPage() {
         ),
       );
       setSuccessMsg(`Saved & activated ${plan.name} at ₦${priceVal.toLocaleString()}`);
-      setAuditReason("");
       setTimeout(() => setSuccessMsg(null), 4000);
     } catch (err) {
       setLivePlansError(err instanceof Error ? err.message : "Failed to save price.");
@@ -490,11 +472,8 @@ export default function VtuServicesPage() {
   const saveLivePlanPrice = savePlanPrice;
 
   async function toggleLivePlanActive(plan: ProviderLivePlan, newEnabled: boolean) {
-    const reason = auditReason.trim();
-    if (reason.length < 5) {
-      setLivePlansError("Enter a reason of at least 5 characters for this plan change.");
-      return;
-    }
+    const reason = promptAuditReason(`${newEnabled ? "enabling" : "disabling"} this data plan`);
+    if (!reason) return;
     setSavingPlanCode(plan.plan_code);
     setLivePlansError(null);
     try {
@@ -527,7 +506,6 @@ export default function VtuServicesPage() {
             : p,
         ),
       );
-      setAuditReason("");
     } catch (err) {
       setLivePlansError(err instanceof Error ? err.message : "Failed to toggle plan.");
     } finally {
@@ -537,11 +515,8 @@ export default function VtuServicesPage() {
 
   async function resetLivePlanPrice(plan: ProviderLivePlan) {
     if (!window.confirm(`Reset "${plan.name}" to provider default cost price of ₦${plan.cost_price}?`)) return;
-    const reason = auditReason.trim();
-    if (reason.length < 5) {
-      setLivePlansError("Enter a reason of at least 5 characters for this price change.");
-      return;
-    }
+    const reason = promptAuditReason("resetting this data plan price");
+    if (!reason) return;
     setSavingPlanCode(plan.plan_code);
     setLivePlansError(null);
     try {
@@ -572,7 +547,6 @@ export default function VtuServicesPage() {
             : p,
         ),
       );
-      setAuditReason("");
     } catch (err) {
       setLivePlansError(err instanceof Error ? err.message : "Failed to reset price.");
     } finally {
@@ -611,21 +585,6 @@ export default function VtuServicesPage() {
           Read-only support access: VTU catalogs and transactions are visible, but plan and price changes are restricted to super admins.
         </div>
       )}
-
-      <label className="block space-y-1.5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs font-semibold text-amber-950">
-        Reason for the next plan or price change <span className="text-rose-700">*</span>
-        <textarea
-          value={auditReason}
-          onChange={(event) => setAuditReason(event.target.value)}
-          maxLength={500}
-          rows={2}
-          placeholder="Explain why this plan, price, or override needs to change"
-          className="w-full rounded-lg border border-amber-300 bg-white px-3 py-2 text-xs font-normal text-slate-800 outline-none focus:border-primary"
-        />
-        <span className="block font-normal text-amber-900/80">
-          This explanation is saved with the admin audit record and cleared after a successful change.
-        </span>
-      </label>
 
       {serviceError && (
         <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs font-medium text-rose-900" role="alert">
