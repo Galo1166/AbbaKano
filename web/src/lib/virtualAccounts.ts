@@ -25,6 +25,19 @@ const virtualAccountCache = new Map<string, {
 }>();
 const virtualAccountRequests = new Map<string, Promise<VirtualAccountResult>>();
 
+function onlyMoniepointAccounts(accounts: VirtualAccount[]): VirtualAccount[] {
+  return accounts.filter((account) => /moniepoint/i.test(account.bankName));
+}
+
+function isMonnifyMoniepointAccount(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  const account = value as Record<string, unknown>;
+  const bankName = account.bankName ?? account.bank_name;
+  return account.provider === "monnify" &&
+    typeof bankName === "string" &&
+    /moniepoint/i.test(bankName);
+}
+
 /**
  * Synchronously returns cached virtual accounts for the given userId,
  * or null if the cache is empty / expired. Used to skip loading spinners.
@@ -34,7 +47,7 @@ export function getCachedVirtualAccounts(userId?: string): VirtualAccountResult 
     const cached = virtualAccountCache.get(userId);
     if (cached && cached.expiresAt > Date.now()) {
       return {
-        accounts: cached.accounts,
+        accounts: onlyMoniepointAccounts(cached.accounts),
         requiresIdentity: false,
         accountWarnings: cached.accountWarnings,
       };
@@ -43,8 +56,10 @@ export function getCachedVirtualAccounts(userId?: string): VirtualAccountResult 
   }
   for (const cached of virtualAccountCache.values()) {
     if (cached && cached.expiresAt > Date.now()) {
+      const accounts = onlyMoniepointAccounts(cached.accounts);
+      if (accounts.length === 0) continue;
       return {
-        accounts: cached.accounts,
+        accounts,
         requiresIdentity: false,
         accountWarnings: cached.accountWarnings,
       };
@@ -122,8 +137,9 @@ export async function fetchVirtualAccounts(
 
   const userId = session.user.id;
   const cached = virtualAccountCache.get(userId);
-  if (!identity && cached && cached.expiresAt > Date.now() && cached.accounts.length > 0) {
-    return { accounts: cached.accounts, requiresIdentity: false };
+  const cachedAccounts = cached ? onlyMoniepointAccounts(cached.accounts) : [];
+  if (!identity && cached && cached.expiresAt > Date.now() && cachedAccounts.length > 0) {
+    return { accounts: cachedAccounts, requiresIdentity: false };
   }
   if (cached) virtualAccountCache.delete(userId);
 
@@ -135,13 +151,16 @@ export async function fetchVirtualAccounts(
     try {
       const { data: tableData } = await supabase
         .from("user_virtual_accounts")
-        .select("bank_name, account_number, account_name")
-        .eq("user_id", userId);
+        .select("bank_name, account_number, account_name, provider")
+        .eq("user_id", userId)
+        .eq("provider", "monnify")
+        .ilike("bank_name", "%Moniepoint%");
 
       if (Array.isArray(tableData) && tableData.length > 0) {
-        return tableData
+        return onlyMoniepointAccounts(tableData
+          .filter(isMonnifyMoniepointAccount)
           .map(normalizeVirtualAccount)
-          .filter((account): account is VirtualAccount => account !== null);
+          .filter((account): account is VirtualAccount => account !== null));
       }
     } catch {
       // ignore table fallback failure
@@ -167,9 +186,10 @@ export async function fetchVirtualAccounts(
     .then(async (response) => {
       let accounts: VirtualAccount[] = [];
       if (Array.isArray(response.accounts)) {
-        accounts = response.accounts
+        accounts = onlyMoniepointAccounts(response.accounts
+          .filter(isMonnifyMoniepointAccount)
           .map(normalizeVirtualAccount)
-          .filter((account): account is VirtualAccount => account !== null);
+          .filter((account): account is VirtualAccount => account !== null));
       }
       const accountWarnings = Array.isArray(response.accountWarnings)
         ? response.accountWarnings.filter((warning): warning is string => typeof warning === "string")

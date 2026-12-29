@@ -1,6 +1,13 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { verifyDataPlanToken } from "../_shared/data-plan-token.ts";
 import { verifyTransactionAuthorization } from "../_shared/transaction-authorization.ts";
+import {
+  SMSHIKASUB_ELECTRICITY_PROVIDER_CODES,
+  callSmsHikasub,
+  getSmsHikasubApiKey,
+  getSmsHikasubError,
+  getSmsHikasubPurchaseStatus,
+} from "../_shared/smshikasub.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -129,8 +136,8 @@ Deno.serve(async (req: Request) => {
     const supabaseUrl = Deno.env.get("SUPABASE_URL");
     const anonKey = Deno.env.get("SUPABASE_ANON_KEY");
     const rawSecretKeys = Deno.env.get("SUPABASE_SECRET_KEYS");
-    const apiKey = Deno.env.get("VTUGATE_API_KEY");
-    if (!supabaseUrl || !anonKey || !rawSecretKeys || !apiKey) {
+    const apiKey = Deno.env.get("VTUGATE_API_KEY") || "";
+    if (!supabaseUrl || !anonKey || !rawSecretKeys) {
       console.error("Electricity purchase function configuration is incomplete.");
       return jsonResponse({ message: "Electricity purchases are unavailable." }, 500);
     }
@@ -147,9 +154,30 @@ Deno.serve(async (req: Request) => {
     const { data: { user }, error: authError } = await userClient.auth.getUser();
     if (authError || !user) return jsonResponse({ message: "Unauthorized." }, 401);
 
+    const supabaseAdmin = createClient(supabaseUrl, serviceKey);
+    const { data: systemSettings, error: settingsError } = await supabaseAdmin
+      .from("admin_system_settings")
+      .select("settings")
+      .eq("id", true)
+      .maybeSingle();
+    if (settingsError) throw settingsError;
+    const primaryProvider = String(
+      systemSettings?.settings?.electricityProviderPrimary || "VTUGATE",
+    ).toUpperCase();
+    if (!["VTUGATE", "SMSHIKASUB"].includes(primaryProvider)) {
+      return jsonResponse({ message: "The configured electricity provider is not supported." }, 503);
+    }
+    if (primaryProvider === "VTUGATE" && !apiKey) {
+      return jsonResponse({ message: "VTUGATE_API_KEY is not configured." }, 503);
+    }
+    if (primaryProvider === "SMSHIKASUB" && !getSmsHikasubApiKey()) {
+      return jsonResponse({ message: "SMSHIKASUB_API_KEY is not configured." }, 503);
+    }
+
     const body = await req.json();
     const provider = String(body?.provider || "").trim().toUpperCase();
     const meterNumber = String(body?.meterNumber || "").replace(/\D/g, "");
+    const meterType = String(body?.meterType || "PREPAID").trim().toLowerCase();
     const amount = Number(body?.amount);
     const idempotencyKey = String(body?.idempotencyKey || "").trim();
     const pin = typeof body?.pin === "string" ? body.pin : "";
@@ -169,15 +197,23 @@ Deno.serve(async (req: Request) => {
     if (!Number.isInteger(amount) || amount < 50 || amount > 100000) {
       return jsonResponse({ message: "Enter an amount between N50 and N100,000." }, 400);
     }
+    if (primaryProvider === "SMSHIKASUB" && amount < 100) {
+      return jsonResponse({ message: "SMSHikasub electricity purchases must be at least N100." }, 400);
+    }
     if (!/^[A-Za-z0-9._:-]{16,100}$/.test(idempotencyKey)) {
       return jsonResponse({ message: "A valid idempotency key is required." }, 400);
     }
 
     const selection = await verifyDataPlanToken(selectionToken, serviceKey, provider);
+    const expectedMeterType = primaryProvider === "SMSHIKASUB"
+      ? meterType
+      : "prepaid";
     if (
       !selection ||
+      selection.provider !== primaryProvider.toLowerCase() ||
       selection.accountNumber !== meterNumber ||
-      (selection.planCode !== "prepaid" && !selection.planCode.endsWith(":prepaid")) ||
+      (selection.planCode !== expectedMeterType &&
+        !selection.planCode.endsWith(`:${expectedMeterType}`)) ||
       selection.price !== 0
     ) {
       return jsonResponse(
@@ -186,7 +222,6 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    const supabaseAdmin = createClient(supabaseUrl, serviceKey);
     const { data: existing, error: existingError } = await supabaseAdmin
       .from("vtu_transactions")
       .select("id, transaction_type, status, provider_reference")
@@ -273,7 +308,7 @@ Deno.serve(async (req: Request) => {
         p_provider: provider,
         p_phone_number: phone,
         p_meter_number: meterNumber,
-        p_plan_code: `${selection.serviceId}:prepaid`,
+        p_plan_code: `${selection.serviceId}:${selection.planCode}`,
         p_plan_label: selection.label,
         p_amount_kobo: amountKobo,
         p_idempotency_key: idempotencyKey,
@@ -303,73 +338,169 @@ Deno.serve(async (req: Request) => {
       }, successful ? 200 : 202);
     }
 
-    const baseUrl = (Deno.env.get("VTU_GATE_BASE_URL") ||
-      "https://api.vtugate.com/api/v1").replace(/\/$/, "");
-    let providerResponse: Response;
-    let providerPayload: Record<string, unknown> | null;
-    try {
-      const result = await vtuGateRequest(baseUrl, apiKey, {
-        service_id: selection.serviceId,
-        meter_no: meterNumber,
-        disco: providerDiscoMap[provider],
-        amount: String(amount),
-        phone_number: phone,
-      });
-      providerResponse = result.response;
-      providerPayload = result.payload;
-    } catch (providerError) {
-      console.error("VTU Gate electricity purchase outcome is unknown:", providerError);
-      return jsonResponse({
-        status: "pending",
-        message: "Your electricity purchase is being checked. Do not submit it again yet.",
-        reference: `ABBA-${transactionId}`,
-      }, 202);
+    let providerPayload: Record<string, unknown> | null = null;
+    let providerReference = `ABBA-${transactionId}`;
+    if (primaryProvider === "SMSHIKASUB") {
+      let result: Awaited<ReturnType<typeof callSmsHikasub>>;
+      try {
+        result = await callSmsHikasub(
+          "/electricity/",
+          getSmsHikasubApiKey(),
+          {
+            provider_code: SMSHIKASUB_ELECTRICITY_PROVIDER_CODES[provider],
+            meter_number: meterNumber,
+            meter_type: selection.planCode,
+            amount,
+            phone,
+          },
+        );
+      } catch (providerError) {
+        console.error("SMSHikasub electricity purchase outcome is unknown:", providerError);
+        const { error } = await supabaseAdmin
+          .from("vtu_transactions")
+          .update({
+            provider: "smshikasub",
+            service_provider: "smshikasub",
+            provider_reference: providerReference,
+            provider_response: {
+              message: providerError instanceof Error
+                ? providerError.message
+                : "SMSHikasub electricity purchase outcome is unknown.",
+            },
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", transactionId)
+          .eq("status", "processing");
+        if (error) console.error("Could not record pending SMSHikasub electricity response:", error);
+        return jsonResponse({
+          status: "pending",
+          message: "Your electricity purchase is being checked. Do not submit it again yet.",
+          reference: providerReference,
+        }, 202);
+      }
+
+      providerPayload = result.data || {
+        message: `SMSHikasub returned an unreadable response (HTTP ${result.response.status}).`,
+      };
+      const providerStatus = getSmsHikasubPurchaseStatus(result.data);
+      if (providerStatus === "pending" ||
+        (!result.response.ok && providerStatus !== "failed")) {
+        const { error } = await supabaseAdmin
+          .from("vtu_transactions")
+          .update({
+            provider: "smshikasub",
+            service_provider: "smshikasub",
+            provider_reference: providerReference,
+            provider_response: providerPayload,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", transactionId)
+          .eq("status", "processing");
+        if (error) console.error("Could not record pending SMSHikasub electricity response:", error);
+        return jsonResponse({
+          status: "pending",
+          message: "Your electricity purchase is being checked. Do not submit it again yet.",
+          reference: providerReference,
+        }, 202);
+      }
+      if (providerStatus === "failed") {
+        const { error: releaseError } = await supabaseAdmin.rpc(
+          "release_electricity_reservation",
+          { p_transaction_id: transactionId, p_provider_response: providerPayload },
+        );
+        if (releaseError) {
+          console.error("Could not release failed SMSHikasub electricity reservation:", releaseError);
+          return jsonResponse({
+            message: "SMSHikasub rejected the purchase, but wallet release needs support review.",
+            reference: providerReference,
+          }, 500);
+        }
+        return jsonResponse({ message: getSmsHikasubError(result.data) }, 400);
+      }
+    } else {
+      const baseUrl = (Deno.env.get("VTU_GATE_BASE_URL") ||
+        "https://api.vtugate.com/api/v1").replace(/\/$/, "");
+      let providerResponse: Response;
+      try {
+        const result = await vtuGateRequest(baseUrl, apiKey, {
+          service_id: selection.serviceId,
+          meter_no: meterNumber,
+          disco: providerDiscoMap[provider],
+          amount: String(amount),
+          phone_number: phone,
+        });
+        providerResponse = result.response;
+        providerPayload = result.payload;
+      } catch (providerError) {
+        console.error("VTU Gate electricity purchase outcome is unknown:", providerError);
+        return jsonResponse({
+          status: "pending",
+          message: "Your electricity purchase is being checked. Do not submit it again yet.",
+          reference: providerReference,
+        }, 202);
+      }
+
+      if (providerResponse.status >= 500) {
+        const { error } = await supabaseAdmin
+          .from("vtu_transactions")
+          .update({
+            provider_response: providerPayload,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", transactionId)
+          .eq("status", "processing");
+        if (error) console.error("Could not record electricity provider response:", error);
+        return jsonResponse({
+          status: "pending",
+          message: "Your electricity purchase is being checked. Do not submit it again yet.",
+          reference: providerReference,
+        }, 202);
+      }
+
+      if (!providerResponse.ok || providerPayload?.status !== true) {
+        const rejection = providerPayload || {
+          message: `VTU Gate rejected the request with HTTP ${providerResponse.status}.`,
+        };
+        const { error: releaseError } = await supabaseAdmin.rpc(
+          "release_electricity_reservation",
+          { p_transaction_id: transactionId, p_provider_response: rejection },
+        );
+        if (releaseError) {
+          console.error("Could not release failed electricity reservation:", releaseError);
+          return jsonResponse({
+            message: "Provider rejected the purchase, but wallet release needs support review.",
+            reference: providerReference,
+          }, 500);
+        }
+        return jsonResponse({
+          message: String(providerPayload?.message || "VTU Gate rejected the electricity purchase."),
+        }, 400);
+      }
+
+      const payloadData = providerPayload.data as Record<string, unknown> | undefined;
+      providerReference = String(
+        payloadData?.external_reference ||
+          payloadData?.transaction_id ||
+          providerPayload.reference ||
+          providerReference,
+      );
     }
 
-    if (providerResponse.status >= 500) {
+    const providerData = providerPayload?.data as Record<string, unknown> | undefined;
+    if (primaryProvider === "SMSHIKASUB") {
       const { error } = await supabaseAdmin
         .from("vtu_transactions")
         .update({
+          provider: "smshikasub",
+          service_provider: "smshikasub",
+          provider_reference: providerReference,
           provider_response: providerPayload,
           updated_at: new Date().toISOString(),
         })
         .eq("id", transactionId)
         .eq("status", "processing");
-      if (error) console.error("Could not record electricity provider response:", error);
-      return jsonResponse({
-        status: "pending",
-        message: "Your electricity purchase is being checked. Do not submit it again yet.",
-        reference: `ABBA-${transactionId}`,
-      }, 202);
+      if (error) console.error("Could not record accepted SMSHikasub electricity response:", error);
     }
-
-    if (!providerResponse.ok || providerPayload?.status !== true) {
-      const rejection = providerPayload || {
-        message: `VTU Gate rejected the request with HTTP ${providerResponse.status}.`,
-      };
-      const { error: releaseError } = await supabaseAdmin.rpc(
-        "release_electricity_reservation",
-        { p_transaction_id: transactionId, p_provider_response: rejection },
-      );
-      if (releaseError) {
-        console.error("Could not release failed electricity reservation:", releaseError);
-        return jsonResponse({
-          message: "Provider rejected the purchase, but wallet release needs support review.",
-          reference: `ABBA-${transactionId}`,
-        }, 500);
-      }
-      return jsonResponse({
-        message: String(providerPayload?.message || "VTU Gate rejected the electricity purchase."),
-      }, 400);
-    }
-
-    const providerData = providerPayload.data as Record<string, unknown> | undefined;
-    const providerReference = String(
-      providerData?.external_reference ||
-        providerData?.transaction_id ||
-        providerPayload.reference ||
-        `ABBA-${transactionId}`,
-    );
     const { data: settlement, error: settlementError } = await supabaseAdmin.rpc(
       "settle_electricity_purchase",
       {
@@ -387,7 +518,14 @@ Deno.serve(async (req: Request) => {
       }, 202);
     }
 
-    const token = String(providerData?.token || providerPayload?.token || "").trim();
+    const apiResponse = providerPayload?.api_response;
+    const token = String(
+      providerData?.token ||
+        providerPayload?.token ||
+        (primaryProvider === "SMSHIKASUB" && typeof apiResponse === "string"
+          ? apiResponse
+          : ""),
+    ).trim();
     const rawUnits = String(
       providerData?.units ||
       providerPayload?.units ||
@@ -409,7 +547,7 @@ Deno.serve(async (req: Request) => {
 
     return jsonResponse({
       status: "success",
-      message: String(providerPayload.message || "Electricity purchase successful."),
+      message: String(providerPayload?.message || "Electricity purchase successful."),
       reference: providerReference,
       balance_kobo: settlement?.balance_after_kobo,
       token: token || undefined,

@@ -9,7 +9,7 @@ const FAQS = [
   },
   {
     question: "Wallet auto-funding transfer pending?",
-    answer: "Transfers to your dedicated Moniepoint, Sterling, or Wema virtual accounts auto-credit instantly. If delayed by interbank switching, copy your bank Session ID and send it to our WhatsApp desk for immediate manual verification.",
+    answer:     "Transfers to your dedicated Moniepoint virtual account auto-credit after confirmation. If delayed, copy your bank Session ID and send it to our WhatsApp desk for manual verification.",
   },
   {
     question: "How do I change or reset my Transaction PIN?",

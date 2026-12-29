@@ -7,6 +7,12 @@ import {
   type BilalSadaSubResponse,
 } from "../_shared/bilalsadasub.ts";
 import { formatDataCapacity } from "../_shared/data-capacity.ts";
+import { getAdminRole } from "../_shared/admin-roles.ts";
+import {
+  getMonnifyBillsConfig,
+  getMonnifyDataCatalog,
+} from "../_shared/monnify-bills.ts";
+import { getSmsHikasubDataPlans } from "../_shared/smshikasub.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -27,7 +33,7 @@ function normalizeNetwork(value: unknown): string {
 }
 
 const supportedProviders = ["DSTV", "GOTV", "STARTIMES", "MTN", "AIRTEL", "GLO", "9MOBILE"];
-const dataPlanSources = ["VTUGATE", "ALRAHUZDATA", "BILALSADASUB"];
+const dataPlanSources = ["VTUGATE", "ALRAHUZDATA", "BILALSADASUB", "MONNIFY", "SMSHIKASUB"];
 
 async function fetchVtuGate(
   baseUrl: string,
@@ -89,9 +95,8 @@ Deno.serve(async (req) => {
     });
     const { data: { user }, error: authError } = await userClient.auth.getUser();
     if (authError || !user) return jsonResponse({ message: "Unauthorized." }, 401);
-    if (user.app_metadata.admin_role !== "super_admin") {
-      return jsonResponse({ message: "Super-admin access is required." }, 403);
-    }
+    const role = getAdminRole(user.app_metadata.admin_role);
+    if (!role) return jsonResponse({ message: "Administrator access is required." }, 403);
 
     const parsed: unknown = await req.json();
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -99,6 +104,12 @@ Deno.serve(async (req) => {
     }
     const body = parsed as Record<string, unknown>;
     const action = typeof body.action === "string" ? body.action : "";
+    if (
+      role !== "super_admin" &&
+      !(role === "support_admin" && ["list", "fetch_provider_plans"].includes(action))
+    ) {
+      return jsonResponse({ message: "Super-admin access is required to change VTU prices." }, 403);
+    }
     const admin = createClient(supabaseUrl, serviceKey);
 
     // ── 1. LIST OVERRIDES ──────────────────────────────────────
@@ -216,6 +227,89 @@ Deno.serve(async (req) => {
             };
           })
           .filter((plan) => plan.plan_code && plan.name && plan.cost_price > 0);
+      } else if (sourceProvider === "MONNIFY") {
+        const monnifyConfig = await getMonnifyBillsConfig(admin);
+        if (!monnifyConfig) {
+          return jsonResponse({ message: "Monnify Bills is not configured." }, 503);
+        }
+        const catalog = await getMonnifyDataCatalog(monnifyConfig, provider);
+        if (!catalog.billerCode) {
+          const billerSummary = catalog.availableBillers
+            .slice(0, 8)
+            .map((biller) => `${biller.name || "Unnamed"} (${biller.code || "no code"})`)
+            .join(", ") || "none";
+          const networkSummary = catalog.availableNetworks.slice(0, 12).join(", ") || "none";
+          const productSummary = catalog.availableProducts
+            .slice(0, 8)
+            .map((product) =>
+              `${product.billerCode}/${product.code} ${product.name} ₦${product.price ?? "open"} [${product.categories.join("|")}; ${product.billers.join("|")}]`
+            )
+            .join("; ") || "none";
+          const matchingBillerSummary = catalog.matchingBillers
+            .slice(0, 8)
+            .map((biller) => `${biller.name} (${biller.code}; ${biller.categories.join("|")})`)
+            .join(", ") || "none";
+          console.warn("Monnify data biller did not match network:", {
+            network: provider,
+            availableBillers: catalog.availableBillers,
+            availableNetworks: catalog.availableNetworks,
+            availableCategories: catalog.availableCategories,
+            matchingBillers: catalog.matchingBillers,
+            availableProducts: catalog.availableProducts,
+          });
+          return jsonResponse({
+            message: `No Monnify data product matched ${provider}. Categories: ${catalog.availableCategories.join(", ") || "none"}. Matching billers: ${matchingBillerSummary}. Data billers: ${billerSummary}. Product network codes: ${networkSummary}. Products: ${productSummary}.`,
+            availableBillers: catalog.availableBillers,
+            availableNetworks: catalog.availableNetworks,
+            availableCategories: catalog.availableCategories,
+            matchingBillers: catalog.matchingBillers,
+            availableProducts: catalog.availableProducts,
+          }, 404);
+        }
+        rawPlans = catalog.products
+          .filter((product) => {
+            const categories = (product.categories || []).map((category) =>
+              normalizeNetwork(category.code || category.name)
+            );
+            const metadataProductType = product.metadata?.productType;
+            const productTypeName = metadataProductType &&
+                typeof metadataProductType === "object" &&
+                "name" in metadataProductType
+              ? normalizeNetwork(metadataProductType.name)
+              : "";
+            return categories.some((value) => value.startsWith("DATA")) ||
+              productTypeName === "DATA";
+          })
+          .map((product) => {
+            const categories = (product.categories || []).map((category) =>
+              normalizeNetwork(category.code || category.name)
+            );
+            const category = categories.find((value) =>
+              ["SME", "GIFTING", "DIRECT", "GENERAL"].includes(value)
+            ) || "GENERAL";
+            return {
+              plan_code: String(product.code || "").trim(),
+              service_id: "0",
+              name: String(product.name || "").trim(),
+              category,
+              cost_price: Number(product.price || 0),
+              source_provider: sourceProvider,
+            };
+          })
+          .filter((plan) =>
+            plan.plan_code && plan.name &&
+            Number.isFinite(plan.cost_price) && plan.cost_price > 0
+          );
+      } else if (sourceProvider === "SMSHIKASUB") {
+        const networkId = String(ALRAHUZ_NETWORK_IDS[provider] || "1");
+        rawPlans = getSmsHikasubDataPlans(provider).map((plan) => ({
+            plan_code: String(plan.id),
+            service_id: networkId,
+            name: plan.label,
+            category: plan.category,
+            cost_price: plan.price,
+            source_provider: sourceProvider,
+        }));
       } else {
         if (!apiKey) {
           return jsonResponse({ message: "VTUGATE API key is not configured." }, 503);

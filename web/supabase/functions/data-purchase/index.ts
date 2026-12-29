@@ -7,6 +7,18 @@ import {
   isAlrahuzSuccess,
   isAlrahuzPending,
 } from "../_shared/alrahuzdata.ts";
+import {
+  getMonnifyBillsConfig,
+  MonnifyBillsError,
+  validateMonnifyBillCustomer,
+  vendMonnifyBill,
+} from "../_shared/monnify-bills.ts";
+import {
+  callSmsHikasub,
+  getSmsHikasubApiKey,
+  getSmsHikasubError,
+  getSmsHikasubPurchaseStatus,
+} from "../_shared/smshikasub.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -109,7 +121,7 @@ Deno.serve(async (req) => {
     const anonKey = Deno.env.get("SUPABASE_ANON_KEY");
     const rawSecretKeys = Deno.env.get("SUPABASE_SECRET_KEYS");
     const alrahuzToken = Deno.env.get("ALRAHUZDATA_API_TOKEN") || Deno.env.get("ALRAHUZ_API_TOKEN") || "";
-    if (!supabaseUrl || !anonKey || !rawSecretKeys || !alrahuzToken) {
+    if (!supabaseUrl || !anonKey || !rawSecretKeys) {
       console.error("Data purchase function configuration is incomplete.");
       return jsonResponse({ message: "Data purchase is temporarily unavailable." }, 500);
     }
@@ -154,13 +166,41 @@ Deno.serve(async (req) => {
       serviceKey,
       network,
     );
-    if (!selection || selection.provider !== "alrahuzdata") {
+    if (!selection || !["alrahuzdata", "bilalsadasub", "monnify", "smshikasub"].includes(selection.provider)) {
       return jsonResponse({
         message: "This data plan is no longer available. Reload plans and choose again.",
       }, 400);
     }
 
     const supabaseAdmin = createClient(supabaseUrl, serviceKey);
+    const { data: systemSettings, error: settingsError } = await supabaseAdmin
+      .from("admin_system_settings")
+      .select("settings")
+      .eq("id", true)
+      .maybeSingle();
+    if (settingsError) throw settingsError;
+    const configuredProvider = String(
+      systemSettings?.settings?.dataProviderPrimary || "ALRAHUZDATA",
+    ).toLowerCase();
+    if (selection.provider !== configuredProvider.toLowerCase()) {
+      return jsonResponse({
+        message: "The selected data provider has changed. Reload plans and try again.",
+      }, 409);
+    }
+    if (selection.provider === "bilalsadasub") {
+      return jsonResponse({
+        message: "BilalSadaSub data purchases are not supported yet. Choose another provider.",
+      }, 503);
+    }
+    if (selection.provider === "smshikasub" && !getSmsHikasubApiKey()) {
+      return jsonResponse({ message: "SMSHIKASUB_API_KEY is not configured." }, 503);
+    }
+    if (selection.provider === "alrahuzdata" && !alrahuzToken) {
+      return jsonResponse({ message: "ALRAHUZDATA API token is not configured." }, 503);
+    }
+    if (selection.provider === "monnify" && (!selection.billerCode || !selection.productCode)) {
+      return jsonResponse({ message: "This Monnify data plan is incomplete. Reload plans and try again." }, 400);
+    }
     const { data: existing, error: existingError } = await supabaseAdmin
       .from("vtu_transactions")
       .select("id, transaction_type, status, provider, provider_reference, provider_response")
@@ -324,6 +364,34 @@ Deno.serve(async (req) => {
       }
     }
 
+    let monnifyConfig: Awaited<ReturnType<typeof getMonnifyBillsConfig>> = null;
+    let monnifyValidation: Awaited<ReturnType<typeof validateMonnifyBillCustomer>> | null = null;
+    if (selection.provider === "monnify") {
+      monnifyConfig = await getMonnifyBillsConfig(supabaseAdmin);
+      if (!monnifyConfig) {
+        return jsonResponse({ message: "Monnify Bills is not configured." }, 503);
+      }
+      try {
+        monnifyValidation = await validateMonnifyBillCustomer(
+          monnifyConfig,
+          selection.productCode!,
+          phone,
+        );
+      } catch (error) {
+        console.error("Monnify data customer validation failed:", error);
+        return jsonResponse({
+          message: error instanceof Error ? error.message : "Could not verify the data recipient.",
+        }, error instanceof MonnifyBillsError && error.httpStatus >= 500 ? 502 : 400);
+      }
+      if (
+        monnifyValidation.vendInstruction?.requireValidationRef === true &&
+        !monnifyValidation.vendInstruction.validationReference &&
+        !monnifyValidation.validationReference
+      ) {
+        return jsonResponse({ message: "Monnify did not return the required validation reference." }, 502);
+      }
+    }
+
     const amountKobo = Math.round(selection.price * 100);
     const providerCode = `${selection.serviceId}:${selection.planCode}`;
     const { data: reservation, error: reservationError } =
@@ -364,7 +432,164 @@ Deno.serve(async (req) => {
     let providerReference = `ABBA-${transactionId}`;
     let providerPending = false;
 
-    if (selection.provider === "alrahuzdata") {
+    if (selection.provider === "smshikasub") {
+      let result: Awaited<ReturnType<typeof callSmsHikasub>>;
+      try {
+        result = await callSmsHikasub(
+          "/data/",
+          getSmsHikasubApiKey(),
+          {
+            network: Number(selection.serviceId),
+            mobile_number: phone,
+            plan: Number(selection.planCode),
+            Ported_number: false,
+          },
+        );
+      } catch (providerError) {
+        console.error("SMSHikasub data purchase outcome is unknown:", providerError);
+        const pendingResponse = {
+          message: providerError instanceof Error
+            ? providerError.message
+            : "SMSHikasub data purchase outcome is unknown.",
+        };
+        const { error: pendingUpdateError } = await supabaseAdmin
+          .from("vtu_transactions")
+          .update({
+            provider_reference: `ABBA-${transactionId}`,
+            provider_response: pendingResponse,
+            service_provider: "smshikasub",
+            provider: "smshikasub",
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", transactionId)
+          .eq("status", "processing");
+        if (pendingUpdateError) {
+          console.error("Could not save pending SMSHikasub data response:", pendingUpdateError);
+        }
+        return jsonResponse({
+          status: "pending",
+          message: "Your data purchase is being checked. Do not submit it again yet.",
+          reference: `ABBA-${transactionId}`,
+        }, 202);
+      }
+      providerPayload = result.data || {
+        message: `SMSHikasub returned an unreadable response (HTTP ${result.response.status}).`,
+      };
+      const status = getSmsHikasubPurchaseStatus(result.data);
+      providerPending = status === "pending" ||
+        (!result.response.ok && status !== "failed");
+      if (!providerPending && status === "failed") {
+        const { error: releaseError } = await supabaseAdmin.rpc(
+          "release_data_reservation",
+          {
+            p_transaction_id: transactionId,
+            p_provider_response: providerPayload,
+          },
+        );
+        if (releaseError) {
+          console.error("Could not release failed SMSHikasub data reservation:", releaseError);
+          return jsonResponse({
+            message: "SMSHikasub rejected the purchase, but wallet release needs support review.",
+            reference: providerReference,
+          }, 500);
+        }
+        return jsonResponse({ message: getSmsHikasubError(result.data) }, 400);
+      }
+    } else if (selection.provider === "monnify") {
+      if (!monnifyConfig) {
+        throw new Error("Monnify Bills configuration was lost before vending.");
+      }
+      const validationReference =
+        monnifyValidation?.vendInstruction?.validationReference ||
+        monnifyValidation?.validationReference;
+      try {
+        providerPayload = await vendMonnifyBill(monnifyConfig, {
+          amount: selection.price,
+          customerId: phone,
+          productCode: selection.productCode!,
+          reference: `ABBA-${transactionId}`,
+          vendReference: `ABBA-${transactionId}`,
+          emailAddress: user.email || undefined,
+          phoneNumber: phone,
+          ...(monnifyValidation?.vendInstruction?.requireValidationRef === true &&
+            validationReference
+            ? { validationReference }
+            : {}),
+        });
+      } catch (providerError) {
+        if (
+          providerError instanceof MonnifyBillsError &&
+          providerError.httpStatus < 500
+        ) {
+          const { error: releaseError } = await supabaseAdmin.rpc(
+            "release_data_reservation",
+            {
+              p_transaction_id: transactionId,
+              p_provider_response: { message: providerError.message },
+            },
+          );
+          if (releaseError) {
+            console.error("Could not release rejected Monnify data reservation:", releaseError);
+            return jsonResponse({
+              message: "Monnify rejected the purchase, but wallet release needs support review.",
+              reference: `ABBA-${transactionId}`,
+            }, 500);
+          }
+          return jsonResponse({ message: providerError.message }, 400);
+        }
+        console.error("Monnify data vend outcome is unknown:", providerError);
+        const { error: pendingUpdateError } = await supabaseAdmin
+          .from("vtu_transactions")
+          .update({
+            provider_reference: `ABBA-${transactionId}`,
+            provider_response: providerError instanceof Error
+              ? { message: providerError.message }
+              : { message: "Monnify outcome is unknown." },
+            service_provider: "monnify",
+            provider: "monnify",
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", transactionId)
+          .eq("status", "processing");
+        if (pendingUpdateError) {
+          console.error("Could not save pending Monnify data response:", pendingUpdateError);
+        }
+        return jsonResponse({
+          status: "pending",
+          message: "Your data purchase is being checked. Do not submit it again yet.",
+          reference: `ABBA-${transactionId}`,
+        }, 202);
+      }
+      const vendStatus = String(
+        providerPayload.vendStatus || providerPayload.status || "",
+      ).toUpperCase();
+      providerReference = String(
+        providerPayload.transactionReference ||
+          providerPayload.vendReference ||
+          `ABBA-${transactionId}`,
+      );
+      providerPending = vendStatus !== "SUCCESS" &&
+        !["FAILED", "FAILURE", "REJECTED"].includes(vendStatus);
+      if (!providerPending) {
+        const { error: releaseError } = await supabaseAdmin.rpc(
+          "release_data_reservation",
+          {
+            p_transaction_id: transactionId,
+            p_provider_response: providerPayload,
+          },
+        );
+        if (releaseError) {
+          console.error("Could not release failed Monnify data reservation:", releaseError);
+          return jsonResponse({
+            message: "Monnify rejected the purchase, but wallet release needs support review.",
+            reference: providerReference,
+          }, 500);
+        }
+        return jsonResponse({
+          message: String(providerPayload.description || "Monnify rejected the data purchase."),
+        }, 400);
+      }
+    } else if (selection.provider === "alrahuzdata") {
       if (!alrahuzToken) {
         return jsonResponse({ message: "ALRAHUZDATA API token is not configured." }, 500);
       }

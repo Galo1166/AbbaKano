@@ -6,6 +6,22 @@ import {
   isAlrahuzSuccess,
   isAlrahuzPending,
 } from "../_shared/alrahuzdata.ts";
+import {
+  getMonnifyBillsConfig,
+  getMonnifyBillers,
+  getMonnifyBillerProducts,
+  MonnifyBillsError,
+  validateMonnifyBillCustomer,
+  vendMonnifyBill,
+  type MonnifyBillProduct,
+} from "../_shared/monnify-bills.ts";
+import {
+  SMSHIKASUB_AIRTIME_NETWORK_NAMES,
+  callSmsHikasub,
+  getSmsHikasubApiKey,
+  getSmsHikasubError,
+  getSmsHikasubPurchaseStatus,
+} from "../_shared/smshikasub.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -94,8 +110,28 @@ Deno.serve(async (req) => {
       );
     }
 
-    if (!alrahuzToken) {
-      return jsonResponse({ message: "ALRAHUZDATA API token is not configured." }, 500);
+    const { data: systemSettings, error: settingsError } = await supabaseAdmin
+      .from("admin_system_settings")
+      .select("settings")
+      .eq("id", true)
+      .maybeSingle();
+    if (settingsError) throw settingsError;
+    const primaryProvider = String(
+      systemSettings?.settings?.airtimeProviderPrimary || "ALRAHUZDATA",
+    ).toUpperCase();
+    if (primaryProvider === "ALRAHUZDATA" && !alrahuzToken) {
+      return jsonResponse({ message: "ALRAHUZDATA API token is not configured." }, 503);
+    }
+    if (primaryProvider === "BILALSADASUB") {
+      return jsonResponse({
+        message: "BilalSadaSub airtime purchases are not supported yet. Choose another provider.",
+      }, 503);
+    }
+    if (primaryProvider === "SMSHIKASUB" && !getSmsHikasubApiKey()) {
+      return jsonResponse({ message: "SMSHIKASUB_API_KEY is not configured." }, 503);
+    }
+    if (!["ALRAHUZDATA", "MONNIFY", "SMSHIKASUB"].includes(primaryProvider)) {
+      return jsonResponse({ message: "The configured airtime provider is not supported." }, 503);
     }
 
     /*
@@ -293,6 +329,57 @@ Deno.serve(async (req) => {
       });
     }
 
+    let monnifyConfig: Awaited<ReturnType<typeof getMonnifyBillsConfig>> = null;
+    let monnifyProduct: MonnifyBillProduct | null = null;
+    let monnifyValidation: Awaited<ReturnType<typeof validateMonnifyBillCustomer>> | null = null;
+    if (primaryProvider === "MONNIFY") {
+      monnifyConfig = await getMonnifyBillsConfig(supabaseAdmin);
+      if (!monnifyConfig) {
+        return jsonResponse({ message: "Monnify Bills is not configured." }, 503);
+      }
+      const billers = await getMonnifyBillers(monnifyConfig, "AIRTIME");
+      const networkBiller = billers.find((biller) => {
+        const name = String(biller.name || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+        const code = String(biller.code || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+        return name.includes(network) || code.includes(network);
+      });
+      const monnifyBillerCode = String(networkBiller?.code || "");
+      if (!monnifyBillerCode) {
+        return jsonResponse({ message: `Monnify has no airtime biller for ${network}.` }, 503);
+      }
+      const products = await getMonnifyBillerProducts(monnifyConfig, monnifyBillerCode);
+      monnifyProduct = products.find((product) =>
+        (
+          String(product.priceType || "").toUpperCase() === "OPEN" ||
+          product.price == null
+        ) &&
+        (product.minAmount == null || amount >= product.minAmount) &&
+        (product.maxAmount == null || amount <= product.maxAmount)
+      ) || null;
+      if (!monnifyProduct?.code) {
+        return jsonResponse({ message: `Monnify has no open-amount airtime product for ${network}.` }, 503);
+      }
+      try {
+        monnifyValidation = await validateMonnifyBillCustomer(
+          monnifyConfig,
+          monnifyProduct.code,
+          phone,
+        );
+      } catch (error) {
+        console.error("Monnify airtime customer validation failed:", error);
+        return jsonResponse({
+          message: error instanceof Error ? error.message : "Could not verify the airtime recipient.",
+        }, error instanceof MonnifyBillsError && error.httpStatus >= 500 ? 502 : 400);
+      }
+      if (
+        monnifyValidation.vendInstruction?.requireValidationRef === true &&
+        !monnifyValidation.vendInstruction.validationReference &&
+        !monnifyValidation.validationReference
+      ) {
+        return jsonResponse({ message: "Monnify did not return the required validation reference." }, 502);
+      }
+    }
+
 const { data: reservationResult, error: reservationError } =
   await supabaseAdmin.rpc("create_airtime_reservation", {
     p_user_id: user.id,
@@ -349,7 +436,7 @@ if (!transactionId) {
      * ----------------------------------------------------
      */
 
-    const chosenProvider = "ALRAHUZDATA";
+    const chosenProvider = primaryProvider;
     let providerData: Record<string, unknown> | null = null;
     let providerReference = `ABBA-${transactionId}`;
     let isSuccess = false;
@@ -357,8 +444,124 @@ if (!transactionId) {
     let providerNeedsReconciliation = false;
     let failureMessage = "Provider rejected the airtime request.";
 
+    if (primaryProvider === "MONNIFY") {
+      try {
+        const validationReference =
+          monnifyValidation?.vendInstruction?.validationReference ||
+          monnifyValidation?.validationReference;
+        const vendResponse = await vendMonnifyBill(monnifyConfig!, {
+          amount,
+          customerId: phone,
+          productCode: monnifyProduct!.code,
+          reference: `ABBA-${transactionId}`,
+          vendReference: `ABBA-${transactionId}`,
+          emailAddress: user.email || undefined,
+          phoneNumber: phone,
+          ...(monnifyValidation?.vendInstruction?.requireValidationRef === true &&
+            validationReference
+            ? { validationReference }
+            : {}),
+        });
+        providerData = vendResponse;
+        providerReference = String(
+          vendResponse.transactionReference ||
+            vendResponse.vendReference ||
+            `ABBA-${transactionId}`,
+        );
+        const vendStatus = String(
+          vendResponse.vendStatus || vendResponse.status || "",
+        ).toUpperCase();
+        isSuccess = vendStatus === "SUCCESS";
+        isPending = !isSuccess &&
+          !["FAILED", "FAILURE", "REJECTED"].includes(vendStatus);
+      } catch (providerError) {
+        if (
+          providerError instanceof MonnifyBillsError &&
+          providerError.httpStatus < 500
+        ) {
+          const { error: releaseError } = await supabaseAdmin.rpc(
+            "release_airtime_reservation",
+            {
+              p_transaction_id: transactionId,
+              p_provider_response: { message: providerError.message },
+            },
+          );
+          if (releaseError) {
+            console.error("Could not release rejected Monnify airtime reservation:", releaseError);
+            return jsonResponse({
+              message: "Monnify rejected the purchase, but wallet release needs support review.",
+              reference: `ABBA-${transactionId}`,
+            }, 500);
+          }
+          return jsonResponse({ message: providerError.message }, 400);
+        }
+        console.error("Monnify airtime vend outcome is unknown:", providerError);
+        const { error: pendingUpdateError } = await supabaseAdmin
+          .from("vtu_transactions")
+          .update({
+            provider: "monnify",
+            service_provider: "monnify",
+            provider_reference: `ABBA-${transactionId}`,
+            provider_response: providerError instanceof Error
+              ? { message: providerError.message }
+              : { message: "Monnify outcome is unknown." },
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", transactionId)
+          .eq("status", "processing");
+        if (pendingUpdateError) {
+          console.error("Could not save pending Monnify airtime response:", pendingUpdateError);
+        }
+        return jsonResponse({
+          status: "pending",
+          message: "Your airtime purchase is being checked. Do not submit it again yet.",
+          reference: `ABBA-${transactionId}`,
+        }, 202);
+      }
+      if (isPending) {
+        const { error: pendingUpdateError } = await supabaseAdmin
+          .from("vtu_transactions")
+          .update({
+            provider_reference: providerReference,
+            provider_response: providerData,
+            service_provider: "monnify",
+            provider: "monnify",
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", transactionId)
+          .eq("status", "processing");
+        if (pendingUpdateError) {
+          console.error("Could not save pending Monnify airtime response:", pendingUpdateError);
+        }
+        return jsonResponse({
+          status: "pending",
+          message: "Your airtime purchase is being checked. Do not submit it again yet.",
+          reference: providerReference,
+        }, 202);
+      }
+      if (!isSuccess && !isPending) {
+        const { error: releaseError } = await supabaseAdmin.rpc(
+          "release_airtime_reservation",
+          {
+            p_transaction_id: transactionId,
+            p_provider_response: providerData,
+          },
+        );
+        if (releaseError) {
+          console.error("Could not release failed Monnify airtime reservation:", releaseError);
+          return jsonResponse({
+            message: "Monnify rejected the purchase, but wallet release needs support review.",
+            reference: providerReference,
+          }, 500);
+        }
+        return jsonResponse({
+          message: String(providerData?.description || "Monnify rejected the airtime purchase."),
+        }, 400);
+      }
+    }
+
     const alrahuzNetworkId = ALRAHUZ_NETWORK_IDS[network];
-    if (!alrahuzNetworkId) {
+    if (primaryProvider === "ALRAHUZDATA" && !alrahuzNetworkId) {
       await supabaseAdmin.rpc("release_airtime_reservation", {
         p_transaction_id: transactionId,
         p_provider_response: {
@@ -371,35 +574,74 @@ if (!transactionId) {
       );
     }
 
-    console.log(`Dispatching airtime to ALRAHUZDATA: network=${alrahuzNetworkId}, amount=${amount}, phone=${phone}`);
-    const alrahuzResult = await callAlrahuzApi<Record<string, unknown>>("/topup/", {
-      method: "POST",
-      token: alrahuzToken,
-      body: {
-        network: alrahuzNetworkId,
-        amount,
-        mobile_number: phone,
-        Ported_number: true,
-        airtime_type: "VTU",
-      },
-      timeoutMs: 45000,
-    });
+    if (primaryProvider === "ALRAHUZDATA") {
+      console.log(`Dispatching airtime to ALRAHUZDATA: network=${alrahuzNetworkId}, amount=${amount}, phone=${phone}`);
+      const alrahuzResult = await callAlrahuzApi<Record<string, unknown>>("/topup/", {
+        method: "POST",
+        token: alrahuzToken,
+        body: {
+          network: alrahuzNetworkId,
+          amount,
+          mobile_number: phone,
+          Ported_number: true,
+          airtime_type: "VTU",
+        },
+        timeoutMs: 45000,
+      });
 
-    providerData = alrahuzResult.data || { error: alrahuzResult.error };
-    isSuccess = alrahuzResult.ok && isAlrahuzSuccess(alrahuzResult.data);
-    isPending = isAlrahuzPending(alrahuzResult.data);
-    providerNeedsReconciliation =
-      (!alrahuzResult.ok && alrahuzResult.status >= 500) ||
-      (!isSuccess && isPending);
-    failureMessage =
-      alrahuzResult.error ||
-      String(alrahuzResult.data?.message || alrahuzResult.data?.msg || alrahuzResult.data?.detail || "ALRAHUZDATA rejected the airtime request.");
+      providerData = alrahuzResult.data || { error: alrahuzResult.error };
+      isSuccess = alrahuzResult.ok && isAlrahuzSuccess(alrahuzResult.data);
+      isPending = isAlrahuzPending(alrahuzResult.data);
+      providerNeedsReconciliation =
+        (!alrahuzResult.ok && alrahuzResult.status >= 500) ||
+        (!isSuccess && isPending);
+      failureMessage =
+        alrahuzResult.error ||
+        String(alrahuzResult.data?.message || alrahuzResult.data?.msg || alrahuzResult.data?.detail || "ALRAHUZDATA rejected the airtime request.");
 
-    if (alrahuzResult.data?.id) {
-      providerReference = String(alrahuzResult.data.id);
+      if (alrahuzResult.data?.id) {
+        providerReference = String(alrahuzResult.data.id);
+      }
+    }
+    if (primaryProvider === "SMSHIKASUB") {
+      try {
+        const result = await callSmsHikasub(
+          "/topup",
+          getSmsHikasubApiKey(),
+          {
+            amount,
+            network: SMSHIKASUB_AIRTIME_NETWORK_NAMES[network],
+            mobile_number: phone,
+            Ported_number: false,
+            airtime_type: "VTU",
+          },
+        );
+        providerData = result.data || {
+          message: `SMSHikasub returned an unreadable response (HTTP ${result.response.status}).`,
+        };
+        const providerStatus = getSmsHikasubPurchaseStatus(result.data);
+        isSuccess = result.response.ok && providerStatus === "success";
+        isPending = providerStatus === "pending" ||
+          (!result.response.ok && providerStatus !== "failed");
+        providerNeedsReconciliation = isPending;
+        failureMessage = getSmsHikasubError(result.data);
+      } catch (providerError) {
+        console.error("SMSHikasub airtime purchase outcome is unknown:", providerError);
+        providerData = {
+          message: providerError instanceof Error
+            ? providerError.message
+            : "SMSHikasub airtime purchase outcome is unknown.",
+        };
+        providerNeedsReconciliation = true;
+        isPending = true;
+      }
     }
 
-    console.log(`${chosenProvider} response:`, JSON.stringify(providerData));
+    if (primaryProvider === "SMSHIKASUB") {
+      console.log("SMSHikasub airtime response received.", { isSuccess, isPending });
+    } else {
+      console.log(`${chosenProvider} response:`, JSON.stringify(providerData));
+    }
 
     if (providerNeedsReconciliation) {
       const { error: pendingUpdateError } = await supabaseAdmin
@@ -407,14 +649,14 @@ if (!transactionId) {
         .update({
           provider_reference: providerReference,
           provider_response: providerData,
-          service_provider: "alrahuzdata",
-          provider: "alrahuzdata",
+          service_provider: chosenProvider.toLowerCase(),
+          provider: chosenProvider.toLowerCase(),
           updated_at: new Date().toISOString(),
         })
         .eq("id", transactionId)
         .eq("status", "processing");
       if (pendingUpdateError) {
-        console.error("Could not save pending ALRAHUZDATA airtime response:", pendingUpdateError);
+        console.error(`Could not save pending ${chosenProvider} airtime response:`, pendingUpdateError);
       }
       return jsonResponse({
         status: "pending",

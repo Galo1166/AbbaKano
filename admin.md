@@ -13,6 +13,18 @@ trusted **app metadata** contains:
 { "admin_role": "super_admin" }
 ```
 
+To provision a support-only administrator, set trusted app metadata to:
+
+```json
+{ "admin_role": "support_admin" }
+```
+
+A `support_admin` can access only Deposits, Transactions, VTU Services, and
+Support Cases. They cannot open overview, users, provider balances, audit logs,
+notifications, or settings. VTU plan changes remain restricted to
+`super_admin`; support admins can list/catalog VTU services but cannot modify
+plans.
+
 The portal checks the session and role before showing admin pages. Admin
 operations are handled by authenticated Supabase Edge Functions; privileged
 service credentials must remain server-side and must never be added to browser
@@ -75,3 +87,58 @@ To provision Billstack accounts for existing customers, apply the
 It processes customers in small batches, preserves existing accounts, and
 reports failed users. It provisions 9PSB, Safehaven, and Providus only; PalmPay
 requires each customer to provide a BVN or NIN.
+
+## Education PIN backend
+
+The education PIN Edge Functions use the existing server-side
+`ALRAHUZDATA_API_TOKEN` secret (or the legacy `ALRAHUZ_API_TOKEN` fallback).
+The web customer-facing purchase screen uses the deployed
+`education-services` and `education-purchase` Edge Functions and the migration
+`web/supabase/migrations/20261115170000_alrahuz_education_pins.sql`.
+
+`education-services` accepts authenticated POST requests with `action:
+"catalog"` to return the education catalog and signed product selections, or
+`action: "validate_jamb"` with `profileId` and `variationCode` to validate a
+JAMB profile. Signed selections expire after 15 minutes. `education-purchase`
+accepts `selectionToken`, a unique `idempotencyKey`, `quantity`, and the
+customer's transaction `pin`; JAMB purchases also include `profileId` and
+`variationCode`. It reserves wallet funds before contacting ALRAHUZDATA and
+settles or releases those funds according to the provider result.
+
+**Confirm product selection with ALRAHUZDATA before deploying purchases.**
+The catalog returns product IDs and prices, but the documented classic
+`POST /api/epin/` request lists `exam_name` and `quantity` (plus JAMB fields),
+not a product ID. The current backend sends those documented fields only. Do
+not enable paid purchases until ALRAHUZDATA confirms that `exam_name` selects
+the exact catalog product and its price, or provides the required supported
+purchase route and credentials for selecting a product by ID.
+
+## Monnify Bills routing (in progress)
+
+The admin settings include provider routing for airtime, data, electricity,
+cable TV, and education PINs. The current Edge Function integration supports
+Monnify catalog discovery and purchases for **data** and **airtime** only.
+Electricity, cable TV, and education PIN purchases still use their existing
+providers; do not select Monnify for those services. BilalSadaSub airtime and
+data checkout are also not implemented by these purchase functions.
+
+Before enabling Monnify routing, set these Supabase Edge Function secrets:
+`MONNIFY_API_KEY`, `MONNIFY_SECRET_KEY`, and `MONNIFY_CONTRACT_CODE`. The
+optional `MONNIFY_BASE_URL` defaults to `https://api.monnify.com`. Apply
+`web/supabase/migrations/20261205110000_monnify_bills_routing.sql`, deploy the
+shared Monnify helper plus `data-services`, `data-purchase`, and
+`purchase-airtime`, then select Monnify only for airtime or data in Admin
+Settings. Customer checkout screens remain unchanged.
+
+For Monnify data plans to appear in customer checkout, use **Admin → VTU
+Services → Mobile Data Plans & Pricing Control**, choose **MONNIFY**, select
+the network, and save/enable each plan with its customer price. Monnify plans
+without an enabled price override are intentionally not offered to customers.
+
+The integration validates customers before vending and keeps uncertain vend
+outcomes pending to avoid charging a customer twice. Automated Monnify requery
+and reconciliation are not yet implemented; operations must verify pending
+transactions with Monnify before resolving them. Confirm the vend reference
+field requirements against the merchant account/test environment before
+production, because the API reference and workflow describe that field
+differently.

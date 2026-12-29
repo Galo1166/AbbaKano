@@ -93,7 +93,7 @@ function IdentityVerificationForm({
             Verify your identity
           </h3>
           <p className={`mt-0.5 text-[11px] leading-snug ${isDark ? "text-slate-400" : "text-slate-500"}`}>
-            Use your BVN or NIN to add Billstack PalmPay and Monnify accounts, including Moniepoint where available.
+            Use your BVN or NIN to generate your dedicated Moniepoint virtual account.
           </p>
         </div>
         <span className={`shrink-0 flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold ${
@@ -334,7 +334,6 @@ export function FundWalletShell() {
     initialCache?.requiresIdentity ?? false,
   );
   const [showIdentityForm, setShowIdentityForm] = useState(false);
-  const [showAdditionalAccountsPrompt, setShowAdditionalAccountsPrompt] = useState(true);
   const [identityType, setIdentityType] = useState<VirtualAccountIdentity["type"]>("nin");
   const [identityValue, setIdentityValue] = useState("");
   const [accountsRetry, setAccountsRetry] = useState(0);
@@ -367,7 +366,6 @@ export function FundWalletShell() {
           setRequiresIdentity(result.requiresIdentity);
           setAccountWarnings(result.accountWarnings || []);
           setShowIdentityForm(result.requiresIdentity);
-          setShowAdditionalAccountsPrompt(false);
         }
       } catch (error) {
         if (!cancelled) {
@@ -633,40 +631,10 @@ export function FundWalletShell() {
                 <p className={`text-[11px] leading-relaxed ${
                   isDark ? "text-slate-400" : "text-slate-500"
                 }`}>
-                  Transfer to any account above. Your wallet will be credited automatically after the transfer is confirmed.
+                  Transfer to your Moniepoint account. Your wallet will be credited automatically after the transfer is confirmed.
                 </p>
                 {copyError && (
                   <p className="text-xs font-medium text-rose-500" role="alert">{copyError}</p>
-                )}
-                {showAdditionalAccountsPrompt && (
-                  <div className={`rounded-xl border p-3 ${
-                    isDark ? "border-[#222634] bg-[#0b0e14]" : "border-slate-200 bg-slate-50"
-                  }`}>
-                    <p className={`text-xs font-bold ${isDark ? "text-white" : "text-slate-900"}`}>
-                      Want more bank accounts?
-                    </p>
-                    <p className={`mt-1 text-[11px] leading-relaxed ${isDark ? "text-slate-400" : "text-slate-500"}`}>
-                      Add Billstack PalmPay and Monnify accounts, including Moniepoint where available, using your BVN or NIN.
-                    </p>
-                    <div className="mt-3 flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setShowIdentityForm(true)}
-                        className="rounded-lg bg-blue-600 px-3 py-2 text-xs font-bold text-white transition-colors hover:bg-blue-500"
-                      >
-                        Yes, generate more
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setShowAdditionalAccountsPrompt(false)}
-                        className={`rounded-lg px-3 py-2 text-xs font-bold transition-colors ${
-                          isDark ? "text-slate-400 hover:bg-[#222634]" : "text-slate-500 hover:bg-slate-100"
-                        }`}
-                      >
-                        Not now
-                      </button>
-                    </div>
-                  </div>
                 )}
               </div>
             ) : (

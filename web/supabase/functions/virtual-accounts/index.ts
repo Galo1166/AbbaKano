@@ -1,9 +1,4 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import {
-  type BillstackBank,
-  createBillstackVirtualAccount,
-  getBillstackConfig,
-} from "../_shared/billstack.ts";
 import { createMonnifyReservedAccount, getMonnifyConfig } from "../_shared/monnify.ts";
 
 const corsHeaders = {
@@ -18,6 +13,13 @@ function jsonResponse(body: unknown, status = 200) {
     status,
     headers: { ...corsHeaders, "Content-Type": "application/json" },
   });
+}
+
+function isMoniepointAccount(account: {
+  bank_name?: string | null;
+  provider?: string | null;
+}) {
+  return account.provider === "monnify" && /moniepoint/i.test(account.bank_name || "");
 }
 
 Deno.serve(async (req) => {
@@ -90,6 +92,8 @@ Deno.serve(async (req) => {
       .from("user_virtual_accounts")
       .select("id, bank_name, bank_code, account_number, account_name, provider, created_at")
       .eq("user_id", user.id)
+      .eq("provider", "monnify")
+      .ilike("bank_name", "%Moniepoint%")
       .order("bank_name");
 
     if (fetchError) {
@@ -109,47 +113,13 @@ Deno.serve(async (req) => {
 
     const customer = { id: user.id, fullName, email, phone };
     const identity = { bvn: bvn || undefined, nin: nin || undefined };
-    const accounts = existingAccounts || [];
-    const billstackConfig = await getBillstackConfig(supabaseAdmin);
+    const accounts = (existingAccounts || []).filter(isMoniepointAccount);
     const accountWarnings: string[] = [];
 
-    if (billstackConfig) {
-      const savedBillstackBanks = new Set(
-        accounts
-          .filter((account) => account.provider === "billstack")
-          .map((account) => String(account.bank_code || "").toUpperCase()),
-      );
-      const billstackBanks: BillstackBank[] = [
-        ...(bvn || nin ? ["PALMPAY" as const] : []),
-        "9PSB",
-        "SAFEHAVEN",
-        "PROVIDUS",
-      ];
-
-      await Promise.all(
-        billstackBanks
-          .filter((bank) => !savedBillstackBanks.has(bank))
-          .map(async (bank) => {
-            try {
-              await createBillstackVirtualAccount(
-                supabaseAdmin,
-                billstackConfig,
-                customer,
-                bank,
-                identity,
-              );
-            } catch (error) {
-              console.error(`Billstack ${bank} account provisioning failed:`, error);
-              if (bank !== "PROVIDUS") {
-                accountWarnings.push(`Could not create your ${bank} account. Other accounts may still be available.`);
-              }
-            }
-          }),
-      );
-    }
-
-    const hasMonnifyAccounts = accounts.some((account) => account.provider === "monnify");
-    if ((bvn || nin) && !hasMonnifyAccounts) {
+    const hasMoniepointAccount = accounts.some(
+      (account) => account.provider === "monnify",
+    );
+    if ((bvn || nin) && !hasMoniepointAccount) {
       try {
         const monnifyConfig = await getMonnifyConfig(supabaseAdmin);
         if (monnifyConfig) {
@@ -164,7 +134,7 @@ Deno.serve(async (req) => {
         }
       } catch (error) {
         console.error("Monnify account provisioning failed:", error);
-        accountWarnings.push("Could not create your Monnify account. Other accounts may still be available.");
+        accountWarnings.push("Could not create your Moniepoint virtual account.");
       }
     }
 
@@ -172,20 +142,24 @@ Deno.serve(async (req) => {
       .from("user_virtual_accounts")
       .select("id, bank_name, bank_code, account_number, account_name, provider, created_at")
       .eq("user_id", user.id)
+      .eq("provider", "monnify")
+      .ilike("bank_name", "%Moniepoint%")
       .order("bank_name");
     if (allAccountsError) throw allAccountsError;
 
-    if (!allAccounts?.length && !bvn && !nin) {
+    const moniepointAccounts = (allAccounts || []).filter(isMoniepointAccount);
+
+    if (!moniepointAccounts.length && !bvn && !nin) {
       return jsonResponse({ accounts: [], requiresIdentity: true });
     }
-    if (!allAccounts?.length) {
+    if (!moniepointAccounts.length) {
       const message = accountWarnings.length
-        ? `We could not create any dedicated accounts. ${accountWarnings.join(" ")}`
-        : "No virtual account provider is configured. Configure Billstack or Monnify.";
+        ? accountWarnings.join(" ")
+        : "No Moniepoint virtual account is available. Configure Monnify.";
       throw new Error(message);
     }
 
-    return jsonResponse({ accounts: allAccounts, accountWarnings });
+    return jsonResponse({ accounts: moniepointAccounts, accountWarnings });
   } catch (error) {
     console.error("virtual-accounts error:", error);
     return jsonResponse(

@@ -24,7 +24,7 @@ export default function AboutPage() {
           <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface-high)] p-4">
             <h3 className="text-sm font-bold text-[var(--text)]">Automated Bank Liquidity</h3>
             <p className="mt-1 text-xs text-[var(--text-muted)]">
-              Powered by multi-bank virtual accounts (Wema Bank, Moniepoint) providing instant wallet deposits with zero manual delays.
+              Powered by dedicated Moniepoint virtual accounts for automated wallet deposits.
             </p>
           </div>
           <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface-high)] p-4">

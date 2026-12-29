@@ -32,7 +32,6 @@ export function FundWalletModal({ isOpen, onClose }: FundWalletModalProps) {
     return getCachedVirtualAccounts()?.requiresIdentity ?? false;
   });
   const [showIdentityForm, setShowIdentityForm] = useState(false);
-  const [showAdditionalAccountsPrompt, setShowAdditionalAccountsPrompt] = useState(true);
   const [identityType, setIdentityType] = useState<VirtualAccountIdentity["type"]>("nin");
   const [identityValue, setIdentityValue] = useState("");
   const [showIdValue, setShowIdValue] = useState(false);
@@ -122,7 +121,6 @@ export function FundWalletModal({ isOpen, onClose }: FundWalletModalProps) {
       setRequiresIdentity(result.requiresIdentity);
       setAccountWarnings(result.accountWarnings || []);
       setShowIdentityForm(result.requiresIdentity);
-      setShowAdditionalAccountsPrompt(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not create your bank account.");
     } finally {
@@ -202,8 +200,8 @@ export function FundWalletModal({ isOpen, onClose }: FundWalletModalProps) {
 
         <p className={`mt-3 mb-4 shrink-0 text-xs leading-relaxed ${isDark ? "text-slate-400" : "text-slate-600"}`}>
           {virtualAccounts.length > 0
-            ? "Transfer to any account below. Your wallet is automatically credited in 15–30 seconds."
-            : "Central Bank of Nigeria (CBN) regulations mandate identity verification before generating automated virtual accounts."}
+            ? "Transfer to your Moniepoint account below. Your wallet is credited after the transfer is confirmed."
+            : "Verify your identity to generate your dedicated Moniepoint virtual account."}
         </p>
 
         {/* Accounts List OR NIN Verification View */}
@@ -242,7 +240,7 @@ export function FundWalletModal({ isOpen, onClose }: FundWalletModalProps) {
                   <p className={`mt-0.5 text-[11px] leading-snug ${
                     isDark ? "text-slate-400" : "text-slate-500"
                   }`}>
-                    Use your BVN or NIN to add Billstack PalmPay and Monnify accounts, including Moniepoint where available.
+                    Use your BVN or NIN to generate your dedicated Moniepoint virtual account.
                   </p>
                 </div>
                 <span className={`shrink-0 flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold ${
@@ -549,28 +547,6 @@ export function FundWalletModal({ isOpen, onClose }: FundWalletModalProps) {
                 </div>
               );
             })}
-            {/* Generate Additional Account with NIN Button */}
-            <div className={`rounded-xl border p-3.5 ${
-              isDark ? "border-[#222634] bg-[#181B25]" : "border-slate-200 bg-slate-50"
-            }`}>
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <p className={`text-xs font-bold ${isDark ? "text-white" : "text-slate-900"}`}>
-                    Need another account?
-                  </p>
-                  <p className={`text-[11px] mt-0.5 ${isDark ? "text-slate-400" : "text-slate-500"}`}>
-                    Generate automated accounts with your NIN or BVN.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowIdentityForm(true)}
-                  className="shrink-0 rounded-lg bg-blue-600 px-3 py-2 text-xs font-bold text-white transition-colors hover:bg-blue-500 cursor-pointer shadow-xs"
-                >
-                  + Generate with NIN
-                </button>
-              </div>
-            </div>
             </>
           ) : (
             /* Empty state when accounts are not yet provisioned */

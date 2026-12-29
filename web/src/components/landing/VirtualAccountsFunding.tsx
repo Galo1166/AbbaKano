@@ -13,10 +13,10 @@ export function VirtualAccountsFunding() {
               Instant Auto-Credit Engine
             </span>
             <h2 className="mt-2 text-3xl font-extrabold tracking-tight text-[var(--text)] sm:text-4xl">
-              Dedicated Virtual Bank Accounts for Zero-Delay Funding
+              Moniepoint Virtual Account for Wallet Funding
             </h2>
             <p className="mt-4 text-base leading-relaxed text-[var(--text-muted)]">
-              Every AbbaKano user receives unique, permanent bank account numbers generated directly upon registration. Transfer from any Nigerian banking app, and your funds reflect automatically in under 30 seconds.
+              Verify your identity to receive a unique Moniepoint virtual account. Transfer from any Nigerian banking app and your wallet is credited after the transfer is confirmed.
             </p>
 
             <div className="mt-8 space-y-4">
@@ -68,37 +68,13 @@ export function VirtualAccountsFunding() {
                 href="/register"
                 className="inline-flex h-11 items-center justify-center rounded-xl bg-[var(--primary)] px-6 text-sm font-bold text-white shadow-sm hover:bg-[var(--primary-container)] active:scale-95"
               >
-                Get Your Dedicated Accounts
+                Get Your Moniepoint Account
               </Link>
             </div>
           </div>
 
-          {/* Right Column: Bank Cards */}
+          {/* Right Column: Moniepoint account preview */}
           <div className="lg:col-span-6 space-y-4">
-            <div className="rounded-2xl border border-[var(--border-high)] bg-[var(--surface)] p-5 shadow-xs">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-500/15 text-purple-600 dark:text-purple-400 font-extrabold text-sm">
-                    WB
-                  </div>
-                  <div>
-                    <span className="block text-sm font-extrabold text-[var(--text)]">Wema Bank</span>
-                    <span className="block text-xs text-[var(--text-muted)]">Dedicated Automated Transfer</span>
-                  </div>
-                </div>
-                <span className="rounded-md bg-[var(--tertiary)]/15 px-2 py-0.5 text-[10px] sm:text-xs font-bold text-[var(--tertiary)] whitespace-nowrap shrink-0">
-                  Active
-                </span>
-              </div>
-              <div className="mt-4 flex items-center justify-between rounded-xl bg-[var(--surface-low)] p-3 border border-[var(--border)]">
-                <div>
-                  <span className="block text-[10px] font-bold uppercase text-[var(--text-muted)]">Account Number</span>
-                  <span className="font-mono text-lg font-bold text-[var(--text)] tracking-wider">7820 •••• 91</span>
-                </div>
-                <span className="text-xs font-bold text-[var(--primary)]">One-Tap Copy</span>
-              </div>
-            </div>
-
             <div className="rounded-2xl border border-[var(--border-high)] bg-[var(--surface)] p-5 shadow-xs">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5 min-w-0">
@@ -107,7 +83,7 @@ export function VirtualAccountsFunding() {
                   </div>
                   <div>
                     <span className="block text-sm font-extrabold text-[var(--text)]">Moniepoint Microfinance Bank</span>
-                    <span className="block text-xs text-[var(--text-muted)]">High Speed Node</span>
+                    <span className="block text-xs text-[var(--text-muted)]">Dedicated virtual account</span>
                   </div>
                 </div>
                 <span className="rounded-md bg-[var(--tertiary)]/15 px-2 py-0.5 text-[10px] sm:text-xs font-bold text-[var(--tertiary)] whitespace-nowrap shrink-0">
@@ -117,33 +93,8 @@ export function VirtualAccountsFunding() {
               <div className="mt-4 flex items-center justify-between rounded-xl bg-[var(--surface-low)] p-3 border border-[var(--border)]">
                 <div>
                   <span className="block text-[10px] font-bold uppercase text-[var(--text-muted)]">Account Number</span>
-                  <span className="font-mono text-lg font-bold text-[var(--text)] tracking-wider">6512 •••• 44</span>
+                  <span className="text-sm font-bold text-[var(--text-muted)]">Assigned after identity verification</span>
                 </div>
-                <span className="text-xs font-bold text-[var(--primary)]">One-Tap Copy</span>
-              </div>
-            </div>
-
-            <div className="rounded-2xl border border-[var(--border-high)] bg-[var(--surface)] p-5 shadow-xs">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-red-500/15 text-red-600 dark:text-red-400 font-extrabold text-sm">
-                    SB
-                  </div>
-                  <div>
-                    <span className="block text-sm font-extrabold text-[var(--text)]">Sterling Bank</span>
-                    <span className="block text-xs text-[var(--text-muted)]">Zero-Fail Redundant Channel</span>
-                  </div>
-                </div>
-                <span className="rounded-md bg-blue-500/15 px-2 py-0.5 text-[10px] sm:text-xs font-bold text-blue-600 dark:text-blue-400 whitespace-nowrap shrink-0">
-                  Backup
-                </span>
-              </div>
-              <div className="mt-4 flex items-center justify-between rounded-xl bg-[var(--surface-low)] p-3 border border-[var(--border)]">
-                <div>
-                  <span className="block text-[10px] font-bold uppercase text-[var(--text-muted)]">Account Number</span>
-                  <span className="font-mono text-lg font-bold text-[var(--text)] tracking-wider">8903 •••• 12</span>
-                </div>
-                <span className="text-xs font-bold text-[var(--primary)]">One-Tap Copy</span>
               </div>
             </div>
           </div>

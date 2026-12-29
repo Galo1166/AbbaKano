@@ -1,4 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { canAccess, getAdminRole } from "../_shared/admin-roles.ts";
 import { recordAdminAuditEvent as recordAuditEvent } from "../_shared/admin-audit.ts";
 
 const corsHeaders = {
@@ -58,8 +59,9 @@ Deno.serve(async (req) => {
     });
     const { data: { user }, error: authError } = await userClient.auth.getUser();
     if (authError || !user) return jsonResponse({ message: "Unauthorized." }, 401);
-    if (user.app_metadata.admin_role !== "super_admin") {
-      return jsonResponse({ message: "Super-admin access is required." }, 403);
+    const role = getAdminRole(user.app_metadata.admin_role);
+    if (!role || !canAccess(role, "vtu_services")) {
+      return jsonResponse({ message: "VTU services access is required." }, 403);
     }
 
     const parsed: unknown = await req.json();
@@ -70,6 +72,9 @@ Deno.serve(async (req) => {
     const action = body.action === "list" || body.action === "create" ||
       body.action === "update" || body.action === "delete" ? body.action : null;
     if (!action) return jsonResponse({ message: "Choose a valid plan action." }, 400);
+    if (role === "support_admin" && action !== "list") {
+      return jsonResponse({ message: "Support administrators can view VTU plans but cannot change them." }, 403);
+    }
     const reason = typeof body.reason === "string" ? body.reason.trim() : "";
     if (action !== "list" && (reason.length < 5 || reason.length > 500)) {
       return jsonResponse({ message: "Enter a reason of 5 to 500 characters for this plan change." }, 400);

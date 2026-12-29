@@ -1,4 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { getAdminRole } from "../_shared/admin-roles.ts";
 import { recordAdminAuditEvent } from "../_shared/admin-audit.ts";
 
 const corsHeaders = {
@@ -49,8 +50,9 @@ Deno.serve(async (req) => {
     });
     const { data: { user }, error: authError } = await userClient.auth.getUser();
     if (authError || !user) return jsonResponse({ message: "Unauthorized." }, 401);
-    if (user.app_metadata.admin_role !== "super_admin") {
-      return jsonResponse({ message: "Super-admin access is required." }, 403);
+    const role = getAdminRole(user.app_metadata.admin_role);
+    if (!role) {
+      return jsonResponse({ message: "Administrator access is required." }, 403);
     }
 
     let body: Record<string, unknown>;
@@ -85,8 +87,13 @@ Deno.serve(async (req) => {
           userAgent: req.headers.get("user-agent")?.slice(0, 500) || "unknown",
         },
         req,
+        role === "support_admin" ? "SUPPORT_ADMIN" : "SUPER_ADMIN",
       );
       return jsonResponse({ success: true });
+    }
+
+    if (role !== "super_admin") {
+      return jsonResponse({ message: "Super-admin access is required." }, 403);
     }
 
     const page = Number.isInteger(body.page) ? Number(body.page) : 1;

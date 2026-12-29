@@ -1,6 +1,13 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { verifyDataPlanToken } from "../_shared/data-plan-token.ts";
 import { verifyTransactionAuthorization } from "../_shared/transaction-authorization.ts";
+import {
+  callSmsHikasub,
+  getSmsHikasubApiKey,
+  getSmsHikasubCablePlans,
+  getSmsHikasubError,
+  getSmsHikasubPurchaseStatus,
+} from "../_shared/smshikasub.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -101,8 +108,8 @@ Deno.serve(async (req) => {
     const supabaseUrl = Deno.env.get("SUPABASE_URL");
     const anonKey = Deno.env.get("SUPABASE_ANON_KEY");
     const rawSecretKeys = Deno.env.get("SUPABASE_SECRET_KEYS");
-    const apiKey = Deno.env.get("VTUGATE_API_KEY");
-    if (!supabaseUrl || !anonKey || !rawSecretKeys || !apiKey) {
+    const apiKey = Deno.env.get("VTUGATE_API_KEY") || "";
+    if (!supabaseUrl || !anonKey || !rawSecretKeys) {
       console.error("Cable purchase function configuration is incomplete.");
       return jsonResponse({ message: "Cable TV purchase is unavailable." }, 500);
     }
@@ -142,19 +149,54 @@ Deno.serve(async (req) => {
       return jsonResponse({ message: "A valid idempotency key is required." }, 400);
     }
 
+    const supabaseAdmin = createClient(supabaseUrl, serviceKey);
+    const { data: systemSettings, error: settingsError } = await supabaseAdmin
+      .from("admin_system_settings")
+      .select("settings")
+      .eq("id", true)
+      .maybeSingle();
+    if (settingsError) throw settingsError;
+    const primaryProvider = String(
+      systemSettings?.settings?.cableProviderPrimary || "VTUGATE",
+    ).toLowerCase();
+    if (!["vtugate", "smshikasub"].includes(primaryProvider)) {
+      return jsonResponse({ message: "The configured cable TV provider is not supported." }, 503);
+    }
+    if (primaryProvider === "vtugate" && !apiKey) {
+      return jsonResponse({ message: "VTUGATE_API_KEY is not configured." }, 503);
+    }
+    if (primaryProvider === "smshikasub" && !getSmsHikasubApiKey()) {
+      return jsonResponse({ message: "SMSHIKASUB_API_KEY is not configured." }, 503);
+    }
+
     const selection = await verifyDataPlanToken(
       selectionToken,
       serviceKey,
       provider,
     );
-    if (!selection || selection.accountNumber !== smartcardNumber) {
+    if (
+      !selection ||
+      selection.accountNumber !== smartcardNumber ||
+      selection.provider !== primaryProvider
+    ) {
       return jsonResponse(
         { message: "This cable package or smartcard verification expired. Verify it again." },
         400,
       );
     }
+    if (primaryProvider === "smshikasub") {
+      const selectedPlan = getSmsHikasubCablePlans(provider).find(
+        (plan) =>
+          plan.id === Number(selection.planCode) &&
+          selection.serviceId === "1" &&
+          plan.price === selection.price &&
+          plan.label === selection.label,
+      );
+      if (!selectedPlan) {
+        return jsonResponse({ message: "This SMSHikasub cable plan is no longer available. Verify the smartcard again." }, 400);
+      }
+    }
 
-    const supabaseAdmin = createClient(supabaseUrl, serviceKey);
     const { data: existing, error: existingError } = await supabaseAdmin
       .from("vtu_transactions")
       .select("id, transaction_type, status, provider_reference")
@@ -270,83 +312,172 @@ Deno.serve(async (req) => {
       }, successful ? 200 : 202);
     }
 
-    const baseUrl = (Deno.env.get("VTU_GATE_BASE_URL") ||
-      "https://api.vtugate.com/api/v1").replace(/\/$/, "");
-    let providerResponse: Response;
-    let providerPayload: Record<string, unknown> | null;
-    try {
-      providerResponse = await fetch(`${baseUrl}/buycabletv`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/x-www-form-urlencoded",
-          Accept: "application/json",
-        },
-        body: new URLSearchParams({
-          service_id: selection.serviceId,
-          phone,
-          smartcard_number: smartcardNumber,
-          amount: String(selection.price),
-          plan_code: selection.planCode,
-          plan_name: selection.label,
-        }),
-        signal: AbortSignal.timeout(45000),
-      });
-      providerPayload = await providerResponse.json().catch(() => null);
-    } catch (providerError) {
-      console.error("VTU Gate cable purchase outcome is unknown:", providerError);
-      return jsonResponse({
-        status: "pending",
-        message: "Your cable TV purchase is being checked. Do not submit it again yet.",
-        reference: `ABBA-${transactionId}`,
-      }, 202);
-    }
+    let providerPayload: Record<string, unknown> | null = null;
+    let providerReference = `ABBA-${transactionId}`;
+    if (primaryProvider === "smshikasub") {
+      let result: Awaited<ReturnType<typeof callSmsHikasub>>;
+      try {
+        result = await callSmsHikasub(
+          "/cable/",
+          getSmsHikasubApiKey(),
+          {
+            plan_id: Number(selection.planCode),
+            smartcard_number: smartcardNumber,
+            phone,
+          },
+        );
+      } catch (providerError) {
+        console.error("SMSHikasub cable purchase outcome is unknown:", providerError);
+        const { error } = await supabaseAdmin
+          .from("vtu_transactions")
+          .update({
+            provider: "smshikasub",
+            service_provider: "smshikasub",
+            provider_reference: providerReference,
+            provider_response: {
+              message: providerError instanceof Error
+                ? providerError.message
+                : "SMSHikasub cable purchase outcome is unknown.",
+            },
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", transactionId)
+          .eq("status", "processing");
+        if (error) console.error("Could not record pending SMSHikasub cable response:", error);
+        return jsonResponse({
+          status: "pending",
+          message: "Your cable TV purchase is being checked. Do not submit it again yet.",
+          reference: providerReference,
+        }, 202);
+      }
+      providerPayload = result.data;
+      const providerStatus = getSmsHikasubPurchaseStatus(result.data);
+      if (providerStatus === "pending" ||
+        (!result.response.ok && providerStatus !== "failed")) {
+        const { error } = await supabaseAdmin
+          .from("vtu_transactions")
+          .update({
+            provider: "smshikasub",
+            service_provider: "smshikasub",
+            provider_reference: providerReference,
+            provider_response: providerPayload,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", transactionId)
+          .eq("status", "processing");
+        if (error) console.error("Could not record pending SMSHikasub cable response:", error);
+        return jsonResponse({
+          status: "pending",
+          message: "Your cable TV purchase is being checked. Do not submit it again yet.",
+          reference: providerReference,
+        }, 202);
+      }
+      if (providerStatus === "failed") {
+        const { error: releaseError } = await supabaseAdmin.rpc(
+          "release_cable_reservation",
+          { p_transaction_id: transactionId, p_provider_response: providerPayload },
+        );
+        if (releaseError) {
+          console.error("Could not release failed SMSHikasub cable reservation:", releaseError);
+          return jsonResponse({
+            message: "SMSHikasub rejected the purchase, but wallet release needs support review.",
+            reference: providerReference,
+          }, 500);
+        }
+        return jsonResponse({ message: getSmsHikasubError(result.data) }, 400);
+      }
+    } else {
+      const baseUrl = (Deno.env.get("VTU_GATE_BASE_URL") ||
+        "https://api.vtugate.com/api/v1").replace(/\/$/, "");
+      let providerResponse: Response;
+      try {
+        providerResponse = await fetch(`${baseUrl}/buycabletv`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/x-www-form-urlencoded",
+            Accept: "application/json",
+          },
+          body: new URLSearchParams({
+            service_id: selection.serviceId,
+            phone,
+            smartcard_number: smartcardNumber,
+            amount: String(selection.price),
+            plan_code: selection.planCode,
+            plan_name: selection.label,
+          }),
+          signal: AbortSignal.timeout(45000),
+        });
+        providerPayload = await providerResponse.json().catch(() => null);
+      } catch (providerError) {
+        console.error("VTU Gate cable purchase outcome is unknown:", providerError);
+        return jsonResponse({
+          status: "pending",
+          message: "Your cable TV purchase is being checked. Do not submit it again yet.",
+          reference: providerReference,
+        }, 202);
+      }
 
-    if (providerResponse.status >= 500) {
+      if (providerResponse.status >= 500) {
+        const { error } = await supabaseAdmin
+          .from("vtu_transactions")
+          .update({
+            provider_response: providerPayload,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", transactionId)
+          .eq("status", "processing");
+        if (error) console.error("Could not record cable provider response:", error);
+        return jsonResponse({
+          status: "pending",
+          message: "Your cable TV purchase is being checked. Do not submit it again yet.",
+          reference: providerReference,
+        }, 202);
+      }
+
+      if (!providerResponse.ok || providerPayload?.status !== true) {
+        const rejection = providerPayload || {
+          message: `VTU Gate rejected the request with HTTP ${providerResponse.status}.`,
+        };
+        const { error: releaseError } = await supabaseAdmin.rpc(
+          "release_cable_reservation",
+          { p_transaction_id: transactionId, p_provider_response: rejection },
+        );
+        if (releaseError) {
+          console.error("Could not release failed cable reservation:", releaseError);
+          return jsonResponse({
+            message: "Provider rejected the purchase, but wallet release needs support review.",
+            reference: providerReference,
+          }, 500);
+        }
+        return jsonResponse({
+          message: String(providerPayload?.message || "VTU Gate rejected the cable purchase."),
+        }, 400);
+      }
+
+      const payloadData = providerPayload.data as Record<string, unknown> | undefined;
+      providerReference = String(
+        payloadData?.external_reference ||
+          payloadData?.transaction_id ||
+          providerPayload.reference ||
+          providerPayload.transaction_id ||
+          providerReference,
+      );
+    }
+    if (primaryProvider === "smshikasub") {
       const { error } = await supabaseAdmin
         .from("vtu_transactions")
         .update({
+          provider: "smshikasub",
+          service_provider: "smshikasub",
+          provider_reference: providerReference,
           provider_response: providerPayload,
           updated_at: new Date().toISOString(),
         })
         .eq("id", transactionId)
         .eq("status", "processing");
-      if (error) console.error("Could not record cable provider response:", error);
-      return jsonResponse({
-        status: "pending",
-        message: "Your cable TV purchase is being checked. Do not submit it again yet.",
-        reference: `ABBA-${transactionId}`,
-      }, 202);
+      if (error) console.error("Could not record accepted SMSHikasub cable response:", error);
     }
-
-    if (!providerResponse.ok || providerPayload?.status !== true) {
-      const rejection = providerPayload || {
-        message: `VTU Gate rejected the request with HTTP ${providerResponse.status}.`,
-      };
-      const { error: releaseError } = await supabaseAdmin.rpc(
-        "release_cable_reservation",
-        { p_transaction_id: transactionId, p_provider_response: rejection },
-      );
-      if (releaseError) {
-        console.error("Could not release failed cable reservation:", releaseError);
-        return jsonResponse({
-          message: "Provider rejected the purchase, but wallet release needs support review.",
-          reference: `ABBA-${transactionId}`,
-        }, 500);
-      }
-      return jsonResponse({
-        message: String(providerPayload?.message || "VTU Gate rejected the cable purchase."),
-      }, 400);
-    }
-
-    const payloadData = providerPayload.data as Record<string, unknown> | undefined;
-    const providerReference = String(
-      payloadData?.external_reference ||
-        payloadData?.transaction_id ||
-        providerPayload.reference ||
-        providerPayload.transaction_id ||
-        `ABBA-${transactionId}`,
-    );
     const { error: settlementError } = await supabaseAdmin.rpc(
       "settle_cable_purchase",
       {

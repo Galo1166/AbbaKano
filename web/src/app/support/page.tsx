@@ -11,7 +11,7 @@ const faqs = [
   {
     question: "Wallet auto-funding transfer pending?",
     answer:
-      "Transfers to your dedicated Wema or Moniepoint virtual accounts auto-credit instantly. If delayed, please verify the bank transaction status and send the Session ID to our WhatsApp desk.",
+      "Transfers to your dedicated Moniepoint virtual account auto-credit after confirmation. If delayed, please verify the bank transaction status and send the Session ID to our WhatsApp desk.",
   },
   {
     question: "How do I change my Transaction PIN?",

@@ -16,12 +16,13 @@ export async function recordAdminAuditEvent(
   action: string,
   details: Record<string, unknown>,
   request: Request,
+  actorRole = "SUPER_ADMIN",
 ) {
   const forwardedFor = request.headers.get("x-forwarded-for");
   const ipAddress = forwardedFor?.split(",")[0]?.trim() || null;
   const { error } = await admin.from("admin_audit_logs").insert({
     actor_user_id: actorUserId,
-    actor_role: "SUPER_ADMIN",
+    actor_role: actorRole,
     action,
     details,
     ip_address: ipAddress,

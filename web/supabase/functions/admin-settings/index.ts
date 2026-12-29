@@ -35,6 +35,9 @@ const settingKeys = [
   "vtuGatewayFallback",
   "airtimeProviderPrimary",
   "dataProviderPrimary",
+  "electricityProviderPrimary",
+  "cableProviderPrimary",
+  "educationProviderPrimary",
 ] as const;
 
 const marginFields = {
@@ -214,11 +217,14 @@ Deno.serve(async (req) => {
         ) {
           return jsonResponse({ message: `Enter a valid ${key}.` }, 400);
         }
-        if (
-          ["airtimeProviderPrimary", "dataProviderPrimary"].includes(key) &&
-          value !== "ALRAHUZDATA" &&
-          value !== "BILALSADASUB"
-        ) {
+        const providerValues: Record<string, string[]> = {
+          airtimeProviderPrimary: ["ALRAHUZDATA", "BILALSADASUB", "MONNIFY", "SMSHIKASUB"],
+          dataProviderPrimary: ["ALRAHUZDATA", "BILALSADASUB", "MONNIFY", "SMSHIKASUB"],
+          electricityProviderPrimary: ["VTUGATE", "SMSHIKASUB"],
+          cableProviderPrimary: ["VTUGATE", "SMSHIKASUB"],
+          educationProviderPrimary: ["ALRAHUZDATA"],
+        };
+        if (key in providerValues && !providerValues[key].includes(String(value))) {
           return jsonResponse({ message: `Choose a supported provider for ${key}.` }, 400);
         }
         if (
@@ -254,6 +260,35 @@ Deno.serve(async (req) => {
       if (bilalProviderActive && !Deno.env.get("BILALSADASUB_API_TOKEN")?.trim()) {
         return jsonResponse({
           message: "Configure the BILALSADASUB_API_TOKEN Supabase secret before routing purchases to BilalSadaSub.",
+        }, 400);
+      }
+      const monnifyProviderActive = [
+        updates.airtimeProviderPrimary ?? current.settings.airtimeProviderPrimary,
+        updates.dataProviderPrimary ?? current.settings.dataProviderPrimary,
+      ].includes("MONNIFY");
+      if (monnifyProviderActive) {
+        const monnifyConfigured = Boolean(
+          Deno.env.get("MONNIFY_API_KEY")?.trim() &&
+          Deno.env.get("MONNIFY_SECRET_KEY")?.trim() &&
+          Deno.env.get("MONNIFY_CONTRACT_CODE")?.trim(),
+        );
+        if (!monnifyConfigured) {
+          return jsonResponse({
+            message: "Configure MONNIFY_API_KEY, MONNIFY_SECRET_KEY, and MONNIFY_CONTRACT_CODE as Supabase Edge Function secrets before routing purchases to Monnify.",
+          }, 400);
+        }
+      }
+      const smsHikasubProviderActive = [
+        "airtimeProviderPrimary",
+        "dataProviderPrimary",
+        "electricityProviderPrimary",
+        "cableProviderPrimary",
+      ].some((key) =>
+        (updates[key] ?? current.settings[key]) === "SMSHIKASUB"
+      );
+      if (smsHikasubProviderActive && !Deno.env.get("SMSHIKASUB_API_KEY")?.trim()) {
+        return jsonResponse({
+          message: "Configure the SMSHIKASUB_API_KEY Supabase Edge Function secret before routing purchases to SMSHikasub.",
         }, 400);
       }
 

@@ -1,6 +1,14 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { createDataPlanToken } from "../_shared/data-plan-token.ts";
 import { ALRAHUZ_NETWORK_IDS, callAlrahuzApi } from "../_shared/alrahuzdata.ts";
+import {
+  getMonnifyBillsConfig,
+  getMonnifyDataCatalog,
+} from "../_shared/monnify-bills.ts";
+import {
+  getSmsHikasubApiKey,
+  getSmsHikasubDataPlans,
+} from "../_shared/smshikasub.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -99,7 +107,7 @@ Deno.serve(async (req) => {
     const anonKey = Deno.env.get("SUPABASE_ANON_KEY");
     const alrahuzToken = Deno.env.get("ALRAHUZDATA_API_TOKEN") || Deno.env.get("ALRAHUZ_API_TOKEN");
     const rawSecretKeys = Deno.env.get("SUPABASE_SECRET_KEYS");
-    if (!supabaseUrl || !anonKey || !alrahuzToken || !rawSecretKeys) {
+    if (!supabaseUrl || !anonKey || !rawSecretKeys) {
       console.error("Data service function configuration is incomplete.");
       return jsonResponse({ message: "Data plans are temporarily unavailable." }, 500);
     }
@@ -128,13 +136,205 @@ Deno.serve(async (req) => {
       return jsonResponse({ message: "Choose a supported network" }, 400);
     }
 
-    const cacheKey = `${network}:${category || "ALL"}`;
+    const supabaseAdmin = createClient(supabaseUrl, serviceKey);
+    const { data: systemSettings, error: settingsError } = await supabaseAdmin
+      .from("admin_system_settings")
+      .select("settings")
+      .eq("id", true)
+      .maybeSingle();
+    if (settingsError) throw settingsError;
+    const primaryProvider = String(
+      systemSettings?.settings?.dataProviderPrimary || "ALRAHUZDATA",
+    ).toUpperCase();
+    const cacheKey = `${primaryProvider}:${network}:${category || "ALL"}`;
     const cached = planCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       return jsonResponse({ plans: cached.plans });
     }
 
-    const supabaseAdmin = createClient(supabaseUrl, serviceKey);
+    if (primaryProvider === "SMSHIKASUB") {
+      if (!getSmsHikasubApiKey()) {
+        return jsonResponse({ message: "SMSHIKASUB_API_KEY is not configured." }, 503);
+      }
+      const networkId = ALRAHUZ_NETWORK_IDS[network];
+      const { data: overrides, error: overridesError } = await supabaseAdmin
+        .from("price_overrides")
+        .select("plan_code, price, enabled, label")
+        .eq("provider", network)
+        .eq("source_provider", "SMSHIKASUB");
+      if (overridesError) throw overridesError;
+      const overrideMap = new Map(
+        (overrides || []).map((row: {
+          plan_code: string;
+          price: number;
+          enabled?: boolean;
+          label?: string;
+        }) => [row.plan_code, row]),
+      );
+      const plans: Record<string, unknown>[] = [];
+      for (const plan of getSmsHikasubDataPlans(network)) {
+        const planCategory = normalizeCategory(plan.category);
+        const override = overrideMap.get(String(plan.id));
+        if (!override || override.enabled !== true || (category && category !== planCategory)) {
+          continue;
+        }
+        const price = Number(override.price);
+        if (!Number.isFinite(price) || price <= 0) continue;
+        const label = override.label || plan.label;
+        const selectionToken = await createDataPlanToken(
+          {
+            provider: "smshikasub",
+            network,
+            label,
+            serviceId: String(networkId),
+            planCode: String(plan.id),
+            price,
+          },
+          signingSecret,
+        );
+        plans.push({
+          label,
+          price,
+          costPrice: plan.price,
+          code: `smshikasub:${plan.id}`,
+          category: planCategory,
+          provider: "smshikasub",
+          selectionToken,
+        });
+      }
+      const sorted = sortPlans(plans);
+      planCache.set(cacheKey, { plans: sorted, expiresAt: Date.now() + 30000 });
+      return jsonResponse({ plans: sorted });
+    }
+
+    if (primaryProvider === "MONNIFY") {
+      const monnifyConfig = await getMonnifyBillsConfig(supabaseAdmin);
+      if (!monnifyConfig) {
+        return jsonResponse({ message: "Monnify Bills is not configured." }, 503);
+      }
+
+      const catalog = await getMonnifyDataCatalog(monnifyConfig, network);
+      if (!catalog.billerCode) {
+        const billerSummary = catalog.availableBillers
+          .slice(0, 8)
+          .map((biller) => `${biller.name || "Unnamed"} (${biller.code || "no code"})`)
+          .join(", ") || "none";
+        const networkSummary = catalog.availableNetworks.slice(0, 12).join(", ") || "none";
+        const productSummary = catalog.availableProducts
+          .slice(0, 8)
+          .map((product) =>
+            `${product.billerCode}/${product.code} ${product.name} ₦${product.price ?? "open"} [${product.categories.join("|")}; ${product.billers.join("|")}]`
+          )
+          .join("; ") || "none";
+        const matchingBillerSummary = catalog.matchingBillers
+          .slice(0, 8)
+          .map((biller) => `${biller.name} (${biller.code}; ${biller.categories.join("|")})`)
+          .join(", ") || "none";
+        return jsonResponse({
+          message: `No Monnify data product matched ${network}. Categories: ${catalog.availableCategories.join(", ") || "none"}. Matching billers: ${matchingBillerSummary}. Data billers: ${billerSummary}. Product network codes: ${networkSummary}. Products: ${productSummary}.`,
+          availableBillers: catalog.availableBillers,
+          availableNetworks: catalog.availableNetworks,
+          availableCategories: catalog.availableCategories,
+          matchingBillers: catalog.matchingBillers,
+          availableProducts: catalog.availableProducts,
+        }, 404);
+      }
+      const { data: monnifyOverrides, error: monnifyOverridesError } =
+        await supabaseAdmin
+          .from("price_overrides")
+          .select("plan_code, price, enabled, label")
+          .eq("provider", network)
+          .eq("source_provider", "MONNIFY");
+      if (monnifyOverridesError) throw monnifyOverridesError;
+      const monnifyOverrideMap = new Map(
+        (monnifyOverrides || []).map((row: {
+          plan_code: string;
+          price: number;
+          enabled: boolean;
+          label: string | null;
+        }) => [row.plan_code, row]),
+      );
+      const monnifyPlans: Record<string, unknown>[] = [];
+      for (const product of catalog.products) {
+        const productCode = String(product.code || "").trim();
+        const productLabel = String(product.name || "").trim();
+        const productCategories = (product.categories || []).map((item) =>
+          normalizeCategory(item.code || item.name)
+        );
+        const metadataProductType = product.metadata?.productType;
+        const isDataProduct = (product.categories || []).some((item) =>
+          normalizeNetwork(item.code || item.name).startsWith("DATA")
+        ) || (
+          metadataProductType !== null &&
+          typeof metadataProductType === "object" &&
+          "name" in metadataProductType &&
+          normalizeNetwork(metadataProductType.name) === "DATA"
+        );
+        const planCategory = productCategories.includes("SME")
+          ? "SME"
+          : productCategories.includes("GIFTING")
+            ? "GIFTING"
+            : productCategories.includes("DIRECT")
+              ? "DIRECT"
+              : "GENERAL";
+        const apiPrice = Number(product.price);
+        const override = monnifyOverrideMap.get(productCode);
+        const label = override?.label || productLabel;
+        const price = override ? Number(override.price) : apiPrice;
+        if (
+          !override?.enabled ||
+          !productCode ||
+          !label ||
+          !isDataProduct ||
+          !productCategories.some((item) =>
+            ["GENERAL", "SME", "GIFTING", "DIRECT"].includes(item)
+          ) ||
+          !Number.isFinite(price) ||
+          price <= 0 ||
+          (category && category !== planCategory)
+        ) {
+          continue;
+        }
+
+        const selectionToken = await createDataPlanToken(
+          {
+            provider: "monnify",
+            network,
+            label,
+            serviceId: "0",
+            planCode: productCode,
+            productCode,
+            price,
+            billerCode: catalog.billerCode,
+          },
+          serviceKey,
+        );
+        monnifyPlans.push({
+          label,
+          price,
+          costPrice: apiPrice,
+          code: `monnify:${productCode}`,
+          category: planCategory,
+          provider: "monnify",
+          selectionToken,
+        });
+      }
+
+      const filtered = sortPlans(monnifyPlans);
+      planCache.set(cacheKey, { plans: filtered, expiresAt: Date.now() + 30000 });
+      return jsonResponse({ plans: filtered });
+    }
+    if (primaryProvider === "BILALSADASUB") {
+      return jsonResponse({
+        message: "BilalSadaSub data-plan checkout is not supported yet. Choose another provider.",
+      }, 503);
+    }
+    if (primaryProvider !== "ALRAHUZDATA") {
+      return jsonResponse({ message: "The configured data provider is not supported." }, 503);
+    }
+    if (!alrahuzToken) {
+      return jsonResponse({ message: "ALRAHUZDATA API token is not configured." }, 503);
+    }
 
     // Batch-load all custom price overrides for this mobile network
     const { data: overrides } = await supabaseAdmin

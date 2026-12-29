@@ -1,5 +1,11 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { createDataPlanToken } from "../_shared/data-plan-token.ts";
+import {
+  callSmsHikasub,
+  getSmsHikasubApiKey,
+  getSmsHikasubCablePlans,
+  getSmsHikasubError,
+} from "../_shared/smshikasub.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -110,8 +116,8 @@ Deno.serve(async (req) => {
     const supabaseUrl = Deno.env.get("SUPABASE_URL");
     const anonKey = Deno.env.get("SUPABASE_ANON_KEY");
     const rawSecretKeys = Deno.env.get("SUPABASE_SECRET_KEYS");
-    const apiKey = Deno.env.get("VTUGATE_API_KEY");
-    if (!supabaseUrl || !anonKey || !rawSecretKeys || !apiKey) {
+    const apiKey = Deno.env.get("VTUGATE_API_KEY") || "";
+    if (!supabaseUrl || !anonKey || !rawSecretKeys) {
       console.error("Cable services function configuration is incomplete.");
       return jsonResponse({ message: "Cable TV verification is unavailable." }, 500);
     }
@@ -140,6 +146,25 @@ Deno.serve(async (req) => {
     }
 
     const supabaseAdmin = createClient(supabaseUrl, serviceKey);
+    const { data: systemSettings, error: settingsError } = await supabaseAdmin
+      .from("admin_system_settings")
+      .select("settings")
+      .eq("id", true)
+      .maybeSingle();
+    if (settingsError) throw settingsError;
+    const primaryProvider = String(
+      systemSettings?.settings?.cableProviderPrimary || "VTUGATE",
+    ).toUpperCase();
+    if (!["VTUGATE", "SMSHIKASUB"].includes(primaryProvider)) {
+      return jsonResponse({ message: "The configured cable TV provider is not supported." }, 503);
+    }
+    if (primaryProvider === "VTUGATE" && !apiKey) {
+      return jsonResponse({ message: "VTUGATE_API_KEY is not configured." }, 503);
+    }
+    if (primaryProvider === "SMSHIKASUB" && !getSmsHikasubApiKey()) {
+      return jsonResponse({ message: "SMSHIKASUB_API_KEY is not configured." }, 503);
+    }
+
     const { data: profile, error: profileError } = await supabaseAdmin
       .from("profiles")
       .select("phone")
@@ -152,6 +177,56 @@ Deno.serve(async (req) => {
         { message: "Add a valid phone number to your profile before verifying a cable account." },
         400,
       );
+    }
+
+    if (primaryProvider === "SMSHIKASUB") {
+      const verification = await callSmsHikasub(
+        "/cable/verify",
+        getSmsHikasubApiKey(),
+        { smartcard: smartcardNumber, provider },
+      );
+      const verificationData = verification.data?.data;
+      const customer = verificationData && typeof verificationData === "object" &&
+          !Array.isArray(verificationData)
+        ? verificationData as Record<string, unknown>
+        : null;
+      if (!verification.response.ok || verification.data?.success !== true) {
+        return jsonResponse(
+          { message: getSmsHikasubError(verification.data) },
+          verification.response.status >= 500 ? 502 : 400,
+        );
+      }
+      const customerName = typeof customer?.customer_name === "string"
+        ? customer.customer_name.trim()
+        : "";
+      if (!customerName) {
+        return jsonResponse({ message: "SMSHikasub did not return a cable customer name." }, 502);
+      }
+      const plans = await Promise.all(
+        getSmsHikasubCablePlans(provider).map(async (plan) => {
+          const selectionToken = await createDataPlanToken(
+            {
+              provider: "smshikasub",
+              network: provider,
+              label: plan.label,
+              serviceId: "1",
+              planCode: String(plan.id),
+              price: plan.price,
+              accountNumber: smartcardNumber,
+            },
+            serviceKey,
+          );
+          return {
+            label: plan.label,
+            price: plan.price,
+            code: `smshikasub:${plan.id}`,
+            category: "Cable TV",
+            provider: "smshikasub",
+            selectionToken,
+          };
+        }),
+      );
+      return jsonResponse({ customerName, accountPhone: phone, plans });
     }
 
     const baseUrl = (Deno.env.get("VTU_GATE_BASE_URL") ||

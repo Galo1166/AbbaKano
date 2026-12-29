@@ -204,12 +204,18 @@ Deno.serve(async (req) => {
       const alrahuzResult = await callAlrahuzApi<AlrahuzUserResponse>("/user/", {
         method: "GET",
         token: alrahuzToken,
+        baseUrl: Deno.env.get("ALRAHUZDATA_BASE_URL") || undefined,
       });
 
       if (!alrahuzResult.ok || !alrahuzResult.data) {
         return jsonResponse(
-          { message: alrahuzResult.error || "Could not load ALRAHUZDATA balance." },
-          502,
+          {
+            message: "ALRAHUZDATA is currently unreachable.",
+            provider: "ALRAHUZDATA",
+            status: "OFFLINE",
+            detail: alrahuzResult.error || "The provider host refused the balance request.",
+          },
+          503,
         );
       }
 

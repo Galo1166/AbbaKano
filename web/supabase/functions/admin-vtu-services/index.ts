@@ -1,4 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { canAccess, getAdminRole } from "../_shared/admin-roles.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -40,8 +41,9 @@ Deno.serve(async (req) => {
     });
     const { data: { user }, error: authError } = await userClient.auth.getUser();
     if (authError || !user) return jsonResponse({ message: "Unauthorized." }, 401);
-    if (user.app_metadata.admin_role !== "super_admin") {
-      return jsonResponse({ message: "Super-admin access is required." }, 403);
+    const role = getAdminRole(user.app_metadata.admin_role);
+    if (!role || !canAccess(role, "vtu_services")) {
+      return jsonResponse({ message: "VTU services access is required." }, 403);
     }
 
     const response = await fetch(`${baseUrl}/fetchallservices`, {

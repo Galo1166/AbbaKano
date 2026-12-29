@@ -1,11 +1,15 @@
 export type DataPlanSelection = {
-  provider: "vtugate" | "alrahuzdata" | "bilalsadasub";
+  provider: "vtugate" | "alrahuzdata" | "bilalsadasub" | "monnify" | "smshikasub";
   network: string;
   label: string;
   serviceId: string;
   planCode: string;
+  productCode?: string;
   price: number;
   accountNumber?: string;
+  billerCode?: string;
+  validationReference?: string;
+  requireValidationRef?: boolean;
   expiresAt: number;
 };
 
@@ -74,12 +78,21 @@ export async function verifyDataPlanToken(
       new TextDecoder().decode(decodeBase64Url(payload)),
     ) as DataPlanSelection;
     if (
-      !["vtugate", "alrahuzdata", "bilalsadasub"].includes(selection.provider) ||
+      !["vtugate", "alrahuzdata", "bilalsadasub", "monnify", "smshikasub"].includes(selection.provider) ||
       selection.network !== requestedNetwork ||
       typeof selection.label !== "string" ||
       !selection.label.trim() ||
-      !/^\d+$/.test(selection.serviceId) ||
+      (selection.provider !== "monnify" && !/^\d+$/.test(selection.serviceId)) ||
       !selection.planCode ||
+      (selection.provider === "monnify" &&
+        (typeof selection.billerCode !== "string" ||
+          !selection.billerCode.trim() ||
+          (selection.productCode !== undefined &&
+            (typeof selection.productCode !== "string" ||
+              !selection.productCode.trim())) ||
+          (selection.requireValidationRef === true &&
+            (typeof selection.validationReference !== "string" ||
+              !selection.validationReference.trim())))) ||
       (selection.accountNumber !== undefined &&
         !/^\d{8,14}$/.test(selection.accountNumber)) ||
       !Number.isFinite(selection.price) ||
@@ -87,7 +100,10 @@ export async function verifyDataPlanToken(
         !(
           ["AEDC", "IKEDC", "KEDCO", "PHED", "JED"].includes(selection.network) &&
           selection.price === 0 &&
-          (selection.planCode === "prepaid" || selection.planCode.endsWith(":prepaid")) &&
+          (selection.planCode === "prepaid" ||
+            selection.planCode === "postpaid" ||
+            selection.planCode.endsWith(":prepaid") ||
+            selection.planCode.endsWith(":postpaid")) &&
           Boolean(selection.accountNumber)
         )) ||
       selection.price > 100000 ||
